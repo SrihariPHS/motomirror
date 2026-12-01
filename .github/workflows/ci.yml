@@ -47,6 +47,11 @@ jobs:
           SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
           yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0"
+      # gradlew was uploaded via GitHub's web UI, which does not preserve the
+      # executable bit, so it lands in the checkout as non-executable.
+      - name: Make gradlew executable
+        working-directory: android
+        run: chmod +x gradlew
       - name: Build debug APK
         working-directory: android
         run: ./gradlew :app:assembleDebug --no-daemon
