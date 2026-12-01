@@ -1,4 +1,8 @@
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 import XCTest
 import MotoMirrorCore
 
@@ -107,7 +111,7 @@ final class ScrcpyControllerTests: XCTestCase {
         XCTAssertEqual(runningPID, secondPIDs[1])
 
         let firstIsGone = await waitUntil(timeout: 3) {
-            Darwin.kill(firstPID, 0) == -1
+            kill(firstPID, 0) == -1
         }
         XCTAssertTrue(firstIsGone, "the first scrcpy process must not be leaked")
 
@@ -266,7 +270,7 @@ final class ScrcpyControllerTests: XCTestCase {
 
         guard let pid else { return }
         let gone = await waitUntil(timeout: 5) {
-            Darwin.kill(pid, 0) == -1
+            kill(pid, 0) == -1
         }
         XCTAssertTrue(gone, "releasing the controller must terminate scrcpy")
     }
