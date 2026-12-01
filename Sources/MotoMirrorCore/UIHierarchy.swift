@@ -1,5 +1,9 @@
 import Foundation
 
+#if canImport(FoundationXML)
+import FoundationXML
+#endif
+
 public struct UIBounds: Codable, Equatable, Sendable {
     public let x: Int
     public let y: Int

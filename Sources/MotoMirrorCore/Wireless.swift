@@ -1,4 +1,8 @@
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 import Foundation
 
 /// A validated `host:port` pair for `adb connect`, `adb pair`, and `adb disconnect`.

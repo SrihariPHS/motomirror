@@ -1,4 +1,8 @@
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 import Foundation
 
 /// Long-lived scrcpy process controller.
@@ -36,7 +40,7 @@ public actor ScrcpyController: ScrcpyControlling {
         let processReference = process
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1) {
             if processReference.isRunning {
-                Darwin.kill(pid, SIGKILL)
+                kill(pid, SIGKILL)
             }
         }
     }
@@ -160,7 +164,7 @@ public actor ScrcpyController: ScrcpyControlling {
         }
 
         if process.isRunning {
-            Darwin.kill(process.processIdentifier, SIGKILL)
+            kill(process.processIdentifier, SIGKILL)
             let killDeadline = Date().addingTimeInterval(Self.killGracePeriod)
             while process.isRunning && Date() < killDeadline {
                 try? await Task.sleep(nanoseconds: UInt64(Self.pollInterval * 1_000_000_000))

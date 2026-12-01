@@ -6,8 +6,21 @@ import Foundation
 /// also appear as an `IP:port` alias. Reachability decides which alias wins;
 /// when both are equally reachable, the mDNS serial wins because it survives
 /// wireless debugging port changes.
+///
+/// Companion rows (`transport == .companion`, serial `companion:<device-id>`)
+/// are never merged with adb rows: they are a different transport to the
+/// same phone, and both stay listed so the user can pick either.
 public enum DeviceListNormalizer {
     public static func normalize(_ devices: [AndroidDevice]) -> [AndroidDevice] {
+        // Companion rows are exempt from merging. Only adb rows (usb /
+        // wireless / unknown) participate in the alias collapse below.
+        let companionRows = devices.filter { $0.transport == .companion }
+        let adbRows = devices.filter { $0.transport != .companion }
+        let normalizedADB = normalizeADB(adbRows)
+        return normalizedADB + companionRows
+    }
+
+    private static func normalizeADB(_ devices: [AndroidDevice]) -> [AndroidDevice] {
         let mdnsIndices = devices.indices.filter { isMDNSSerial(devices[$0].serial) }
         guard !mdnsIndices.isEmpty else { return devices }
 

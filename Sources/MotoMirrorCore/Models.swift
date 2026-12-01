@@ -13,6 +13,7 @@ public struct AndroidDevice: Identifiable, Equatable, Sendable, Codable {
     public enum Transport: String, Sendable, Codable {
         case usb
         case wireless
+        case companion
         case unknown
     }
 
