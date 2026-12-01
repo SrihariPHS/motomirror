@@ -178,11 +178,11 @@ final class AppModel: ObservableObject {
         self.scrcpy = scrcpy
         self.toolchain = toolchain
         self.isDemoMode = demoMode
+        let defaults = UserDefaults.standard
         self.transport = demoMode
             ? .adb
             : CompanionTransportMode(rawValueLoose: defaults.string(forKey: MMDefaults.transport))
 
-        let defaults = UserDefaults.standard
         self.usbOnly = demoMode ? false : defaults.bool(forKey: MMDefaults.usbOnly)
         let storedPreset = defaults
             .string(forKey: MMDefaults.preset)
@@ -1740,7 +1740,7 @@ final class AppModel: ObservableObject {
             }
             // Frames from the controller drive the in-app mirror window.
             Task { @MainActor in
-                await controller.onFrame = { [weak self] pixelBuffer, _ in
+                await controller.setOnFrame { [weak self] pixelBuffer, _ in
                     Task { @MainActor in self?.companionFrame = pixelBuffer }
                 }
             }

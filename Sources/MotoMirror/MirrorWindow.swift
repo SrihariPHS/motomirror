@@ -1,6 +1,7 @@
 import AppKit
 import CoreImage
 import CoreVideo
+import MotoMirrorCore
 import SwiftUI
 
 /// The in-app mirror window for companion mode. scrcpy opens its own
