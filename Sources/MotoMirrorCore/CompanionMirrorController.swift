@@ -47,6 +47,13 @@ public actor CompanionMirrorController: ScrcpyControlling {
     /// mirror window.
     public var onFrame: (@Sendable (CVPixelBuffer, CMTime) -> Void)?
 
+    /// Sets the frame handler. Actor-isolated state can only be mutated
+    /// from inside the actor, so callers use this instead of assigning
+    /// `onFrame` directly.
+    public func setOnFrame(_ handler: (@Sendable (CVPixelBuffer, CMTime) -> Void)?) {
+        onFrame = handler
+    }
+
     private let decoder = CompanionVideoDecoder()
     #endif
     #if canImport(AVFoundation)
