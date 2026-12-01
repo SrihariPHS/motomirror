@@ -9,6 +9,8 @@ struct SettingsView: View {
     @State private var scrcpyPath: String
     @State private var showResetConfirmation = false
     @State private var savedPulse = false
+    @State private var wakeMessage: String?
+    @State private var isWaking = false
 
     init() {
         let defaults = UserDefaults.standard
@@ -20,6 +22,8 @@ struct SettingsView: View {
         TabView {
             toolsTab
                 .tabItem { Label("Tools", systemImage: "wrench.and.screwdriver") }
+            transportTab
+                .tabItem { Label("Transport", systemImage: "arrow.left.arrow.right") }
             defaultsTab
                 .tabItem { Label("Mirroring", systemImage: "slider.horizontal.3") }
             recordingTab
@@ -135,6 +139,98 @@ struct SettingsView: View {
                 }
             }
             .padding(20)
+        }
+    }
+
+    // MARK: - Transport
+
+    private var transportTab: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                SettingsSection(
+                    title: "Transport",
+                    subtitle: "How this Mac reaches the phone",
+                    icon: "arrow.left.arrow.right"
+                ) {
+                    Picker("Transport", selection: Binding(
+                        get: { model.transport },
+                        set: { model.setTransport($0) }
+                    )) {
+                        ForEach(CompanionTransportMode.allCases, id: \.self) { mode in
+                            Text(mode.label).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.radioGroup)
+                    .disabled(model.status.isActive)
+
+                    Text(transportExplanation)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                SettingsSection(
+                    title: "Companion app",
+                    subtitle: model.companionAvailable ? "A companion phone is known" : "No companion phone found yet",
+                    icon: "iphone.gen1"
+                ) {
+                    if let stored = CompanionStoredEndpoint.load() {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(MMTheme.green)
+                            Text("Paired phone: \(stored.model ?? stored.deviceID ?? stored.host):\(stored.port)")
+                                .font(.system(size: 11, design: .monospaced))
+                        }
+                    } else {
+                        Text("No phone has been paired yet. Install the companion app on the phone, open it, and pair with the 6-digit code it shows (see docs/SETUP-COMPANION.md in the repo).")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    HStack(spacing: 9) {
+                        Button {
+                            isWaking = true
+                            wakeMessage = nil
+                            Task {
+                                let woken = await model.wakeCompanion()
+                                wakeMessage = woken
+                                    ? "Phone answered."
+                                    : "Phone did not answer. Check it is on the same Wi-Fi (or tailnet) and the companion app is installed."
+                                isWaking = false
+                            }
+                        } label: {
+                            Label(isWaking ? "Waking…" : "Wake test", systemImage: "bell.badge")
+                        }
+                        .buttonStyle(MMSecondaryButtonStyle())
+                        .disabled(isWaking || model.status.isActive)
+
+                        if let wakeMessage {
+                            Text(wakeMessage)
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+
+                    Text("Wake test opens a connection to the last paired phone. The companion app sits dormant until the Mac calls it — no wireless debugging toggle needed on the phone.")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(20)
+        }
+    }
+
+    private var transportExplanation: String {
+        switch model.transport {
+        case .auto:
+            return "Auto tries adb + scrcpy first and falls back to the companion app when a companion phone is known. Both device lists merge."
+        case .adb:
+            return "ADB + scrcpy only — the original behaviour. The phone needs USB or wireless debugging turned on."
+        case .companion:
+            return "Companion app only — no adb, no scrcpy, no wireless debugging toggle. The phone runs the companion app, which wakes when this Mac calls it."
         }
     }
 
