@@ -1,4 +1,8 @@
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 import Foundation
 import MotoMirrorCore
 
@@ -420,9 +424,60 @@ struct InfoPayload: Encodable {
 // MARK: - Commands
 
 enum CLI {
-    static func makeToolbox() throws -> AgentToolbox {
-        let adb = try ToolLocator.requireADB()
-        return AgentToolbox(adbURL: adb, scrcpyURL: ToolLocator.scrcpy())
+    /// The transport for this invocation (`--transport` wins, then
+    /// `MOTOMIRROR_TRANSPORT`, else `adb`). Set once in `run(_:)`.
+    static var transport: CompanionTransportMode = .adb
+    static var usbOnly = false
+
+    static func makeToolbox() async throws -> AgentToolbox {
+        switch transport {
+        case .companion:
+            return AgentToolbox(companionClient: try await makeCompanionClient())
+        case .auto:
+            let adb = try ToolLocator.requireADB()
+            return AgentToolbox(
+                adbURL: adb,
+                scrcpyURL: ToolLocator.scrcpy(),
+                companionClient: try await makeCompanionClient()
+            )
+        case .adb:
+            let adb = try ToolLocator.requireADB()
+            return AgentToolbox(adbURL: adb, scrcpyURL: ToolLocator.scrcpy())
+        }
+    }
+
+    /// A CompanionClient seeded with the stored endpoint and any online
+    /// Tailscale Android peers.
+    static func makeCompanionClient() async -> CompanionClient {
+        let client = CompanionClient()
+        var endpoints: [CompanionEndpoint] = []
+        if let stored = CompanionStoredEndpoint.load() {
+            endpoints.append(stored)
+        }
+        if let cli = TailscaleDiscovery.locateCLI(),
+           let peers = try? await TailscaleDiscovery.status(using: cli) {
+            for peer in TailscaleDiscovery.androidPeers(from: peers) where peer.online {
+                if let ipv4 = peer.ipv4 {
+                    endpoints.append(CompanionEndpoint(host: ipv4, model: peer.hostName))
+                }
+            }
+        }
+        await client.updateEndpoints(endpoints)
+        return client
+    }
+
+    /// The device service for this invocation's transport: adb, the
+    /// companion client, or both merged (auto).
+    static func makeDeviceService() async throws -> any ADBServicing {
+        switch transport {
+        case .companion:
+            return await makeCompanionClient()
+        case .auto:
+            let adbClient = makeADBClient(adbURL: try ToolLocator.requireADB())
+            return MergedDeviceService(adb: adbClient, companion: await makeCompanionClient())
+        case .adb:
+            return makeADBClient(adbURL: try ToolLocator.requireADB())
+        }
     }
 
     static let usageText = """
@@ -439,6 +494,10 @@ enum CLI {
       motomirrorctl wireless connect --host HOST --port PORT
       motomirrorctl wireless disconnect --host HOST --port PORT
       motomirrorctl wireless tcpip --serial SERIAL [--port PORT]
+      motomirrorctl companion discover [--json]
+      motomirrorctl companion pair --host HOST --port PORT --code CODE
+      motomirrorctl companion wake [--host HOST] [--port PORT]
+      motomirrorctl companion status [--json]
       motomirrorctl tailscale peers [--json]
       motomirrorctl tailscale status [--json]
       motomirrorctl apps list|current|launch|stop|install|uninstall [--serial S] [--json]
@@ -468,13 +527,40 @@ enum CLI {
 
     ENVIRONMENT:
       MOTOMIRROR_ADB, MOTOMIRROR_SCRCPY, MOTOMIRROR_FFMPEG override tool paths.
+      MOTOMIRROR_TRANSPORT selects the transport: adb (default), companion,
+      auto, or usb. --transport adb|companion|auto|usb overrides it.
+      Companion mode needs no adb: the phone runs the companion app, which
+      wakes when this Mac calls it (see docs/SETUP-COMPANION.md).
     """
 
     static func run(_ arguments: [String]) async throws -> Int32 {
         var arguments = arguments
-        let usbOnly = arguments.contains("--usb")
+        var usbOnly = arguments.contains("--usb")
             || ProcessInfo.processInfo.environment["MOTOMIRROR_TRANSPORT"]?.lowercased() == "usb"
         arguments.removeAll { $0 == "--usb" }
+        var transport = CompanionTransportMode.adb
+        if let index = arguments.firstIndex(of: "--transport") {
+            guard index + 1 < arguments.count else {
+                throw CLIError.usage("--transport requires a value: adb, companion, auto, or usb.")
+            }
+            switch arguments[index + 1].lowercased() {
+            case "usb": transport = .adb; usbOnly = true
+            case "companion": transport = .companion
+            case "auto": transport = .auto
+            case "adb": transport = .adb
+            default: throw CLIError.usage("--transport must be adb, companion, auto, or usb.")
+            }
+            arguments.removeSubrange(index...index + 1)
+        } else if let raw = ProcessInfo.processInfo.environment["MOTOMIRROR_TRANSPORT"]?.lowercased() {
+            switch raw {
+            case "companion": transport = .companion
+            case "auto": transport = .auto
+            case "usb": transport = .adb; usbOnly = true
+            default: transport = .adb
+            }
+        }
+        Self.transport = transport
+        Self.usbOnly = usbOnly
         var globalSerial: String?
         if let index = arguments.firstIndex(of: "--serial"), index + 1 < arguments.count {
             globalSerial = arguments[index + 1]
@@ -529,6 +615,8 @@ enum CLI {
             return try await mirror(rest)
         case "wireless":
             return try await wireless(rest)
+        case "companion":
+            return try await companion(rest)
         case "tailscale":
             return try await tailscale(rest)
         case "version", "--version", "-v":
@@ -594,8 +682,7 @@ enum CLI {
 
     static func devices(_ arguments: [String]) async throws -> Int32 {
         let options = try CommandOptions(arguments, flagOptions: ["json"])
-        let adbURL = try ToolLocator.requireADB()
-        let devices = try await makeADBClient(adbURL: adbURL).devices()
+        let devices = try await makeDeviceService().devices()
 
         if options.flags.contains("json") {
             writeStandardOutput(try jsonString(devices.map(DevicePayload.init)))
@@ -637,8 +724,7 @@ enum CLI {
             flagOptions: ["json"]
         )
         let serial = try options.required("serial")
-        let adbURL = try ToolLocator.requireADB()
-        let client = makeADBClient(adbURL: adbURL)
+        let client = try await makeDeviceService()
         let devices = try await client.devices()
         guard let device = devices.first(where: { $0.serial == serial }) else {
             throw CLIError.failure(
@@ -689,8 +775,7 @@ enum CLI {
         let options = try CommandOptions(arguments, valueOptions: ["serial", "out"])
         let serial = try options.required("serial")
         let outputPath = expandedPath(try options.required("out"))
-        let adbURL = try ToolLocator.requireADB()
-        let data = try await makeADBClient(adbURL: adbURL).screenshot(serial: serial)
+        let data = try await makeDeviceService().screenshot(serial: serial)
 
         guard !data.isEmpty else {
             throw CLIError.failure("adb returned an empty screenshot for \(serial).")
@@ -745,17 +830,16 @@ enum CLI {
             recordEnabled: recordPath != nil,
             extraArguments: extraArguments
         )
-        try ScrcpyCommand.validate(serial: serial, options: scrcpyOptions)
+        if !CompanionProtocol.isCompanionSerial(serial) {
+            try ScrcpyCommand.validate(serial: serial, options: scrcpyOptions)
+        }
 
         if let recordPath {
             try ensureParentDirectory(for: recordPath)
             scrcpyOptions.recordEnabled = true
         }
 
-        let toolchain = try ToolLocator.requireToolchain()
-        let adbClient = makeADBClient(adbURL: toolchain.adb)
-
-        let devices = try await adbClient.devices()
+        let devices = try await makeDeviceService().devices()
         guard let device = devices.first(where: { $0.serial == serial }) else {
             throw CLIError.failure("Device \(serial) is not connected. Run 'motomirrorctl devices'.")
         }
@@ -765,11 +849,19 @@ enum CLI {
             )
         }
 
-        let controller: any ScrcpyControlling = ScrcpyController(
-            scrcpyURL: toolchain.scrcpy,
-            adbURL: toolchain.adb,
-            runner: ProcessRunner()
-        )
+        // Companion serials mirror through the companion controller (in-app
+        // window on macOS); everything else uses scrcpy.
+        let controller: any ScrcpyControlling
+        if CompanionProtocol.isCompanionSerial(serial) {
+            controller = CompanionMirrorController(client: await makeCompanionClient())
+        } else {
+            let toolchain = try ToolLocator.requireToolchain()
+            controller = ScrcpyController(
+                scrcpyURL: toolchain.scrcpy,
+                adbURL: toolchain.adb,
+                runner: ProcessRunner()
+            )
+        }
 
         try await controller.start(serial: serial, options: scrcpyOptions, recordPath: recordPath)
 
@@ -848,6 +940,12 @@ enum CLI {
     // MARK: wireless
 
     static func wireless(_ arguments: [String]) async throws -> Int32 {
+        guard transport != .companion else {
+            throw CLIError.failure(
+                "Wireless debugging commands need adb. For the companion app use "
+                    + "'motomirrorctl companion ...', or run with --transport adb."
+            )
+        }
         guard let subcommand = arguments.first else {
             throw CLIError.usage(
                 "Missing wireless subcommand. Use discover, pair, connect, disconnect, or tcpip."
@@ -915,6 +1013,95 @@ enum CLI {
 
         default:
             throw CLIError.usage("Unknown wireless subcommand '\(subcommand)'.")
+        }
+    }
+
+    // MARK: companion
+
+    static func companion(_ arguments: [String]) async throws -> Int32 {
+        guard let subcommand = arguments.first else {
+            throw CLIError.usage("Missing companion subcommand. Use discover, pair, wake, or status.")
+        }
+        let rest = Array(arguments.dropFirst())
+        switch subcommand {
+        case "discover":
+            let options = try CommandOptions(rest, flagOptions: ["json"])
+            // Browse for companion phones for 3 seconds (NetServiceBrowser
+            // needs the main run loop).
+            final class EndpointBox: @unchecked Sendable {
+                var endpoints: [CompanionEndpoint] = []
+            }
+            let box = EndpointBox()
+            let discovery = CompanionDiscovery()
+            discovery.start { endpoints in box.endpoints = endpoints }
+            RunLoop.main.run(until: Date().addingTimeInterval(3))
+            discovery.stop()
+            var found = box.endpoints
+            if let stored = CompanionStoredEndpoint.load(),
+               !found.contains(where: { $0.deviceID == stored.deviceID }) {
+                found.append(stored)
+            }
+            if options.flags.contains("json") {
+                writeStandardOutput(try jsonString(found))
+            } else if found.isEmpty {
+                writeStandardOutput(
+                    "No companion phones found. Install the companion app on the phone "
+                        + "and keep it on this Wi-Fi network."
+                )
+            } else {
+                for endpoint in found {
+                    writeStandardOutput(
+                        "\(endpoint.deviceID ?? "-")\t\(endpoint.host):\(endpoint.port)\t\(endpoint.model ?? "-")"
+                    )
+                }
+            }
+            return 0
+
+        case "pair":
+            let options = try CommandOptions(rest, valueOptions: ["host", "port", "code"])
+            let host = try validHost(options.required("host"))
+            let port = try options.requiredPort("port")
+            let code = try options.required("code")
+            let client = await makeCompanionClient()
+            let result = try await client.pair(host: host, port: port, code: code)
+            writeStandardOutput(result)
+            return 0
+
+        case "wake":
+            let options = try CommandOptions(rest, valueOptions: ["host", "port"])
+            let client = await makeCompanionClient()
+            if let host = options.string("host") {
+                let port = try options.port("port", default: CompanionProtocol.defaultPort)
+                let woken = await CompanionWake.wake(
+                    client: client,
+                    endpoint: CompanionEndpoint(host: host, port: port)
+                )
+                writeStandardOutput(woken ? "Phone answered." : "Phone did not answer.")
+                return woken ? 0 : 1
+            }
+            let woken = await CompanionWake.wakeStored(client: client)
+            writeStandardOutput(
+                woken ? "Phone answered." : "No stored endpoint, or the phone did not answer."
+            )
+            return woken ? 0 : 1
+
+        case "status":
+            let options = try CommandOptions(rest, flagOptions: ["json"])
+            let client = await makeCompanionClient()
+            let devices = (try? await client.devices()) ?? []
+            if options.flags.contains("json") {
+                writeStandardOutput(try jsonString(devices.map(DevicePayload.init)))
+            } else if devices.isEmpty {
+                writeStandardOutput("No companion devices connected.")
+            } else {
+                for device in devices {
+                    writeStandardOutput("\(device.serial)\t\(device.state.rawValue)\t\(device.displayName)")
+                }
+            }
+            return 0
+
+        default:
+            throw CLIError.usage("Unknown companion subcommand '\(subcommand)'.")
         }
     }
 

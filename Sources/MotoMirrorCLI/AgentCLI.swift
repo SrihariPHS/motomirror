@@ -332,6 +332,7 @@ enum DeviceResolver {
     static func resolve(toolbox: AgentToolbox, options: CommandOptions) async throws -> String {
         let usbOnly = options.flags.contains("usb")
             || ProcessInfo.processInfo.environment["MOTOMIRROR_TRANSPORT"]?.lowercased() == "usb"
+        let transport = await toolbox.transport
         let devices = try await toolbox.client.devices()
         if let serial = options.string("serial") {
             if usbOnly {
@@ -344,14 +345,37 @@ enum DeviceResolver {
                     )
                 }
             }
+            if transport == .companion {
+                guard let device = devices.first(where: { $0.serial == serial }),
+                      device.transport == .companion
+                else {
+                    throw CLIError.failure(
+                        "Companion transport is selected and \(serial) is not a companion device. "
+                            + "Pair the companion app on the phone first."
+                    )
+                }
+            }
             return serial
         }
-        let usable = devices.filter { $0.state == .device && (!usbOnly || $0.transport == .usb) }
+        let usable = devices.filter { device in
+            guard device.state == .device else { return false }
+            if usbOnly { return device.transport == .usb }
+            switch transport {
+            case .companion: return device.transport == .companion
+            case .adb: return device.transport != .companion
+            case .auto: return true
+            }
+        }
         guard let device = usable.first else {
             if usbOnly {
                 throw CLIError.failure(
                     "No USB device. Connect a USB data cable and authorize USB debugging; "
                         + "wireless debugging is not required."
+                )
+            }
+            if transport == .companion {
+                throw CLIError.failure(
+                    "No usable companion device. Pair the companion app on the phone first."
                 )
             }
             throw CLIError.failure("No usable Android device.")

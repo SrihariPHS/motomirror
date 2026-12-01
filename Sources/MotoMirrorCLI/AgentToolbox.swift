@@ -19,16 +19,213 @@ struct AgentToolResult {
     }
 }
 
-actor AgentToolbox {
-    let client: ADBClient
-    let actions: DeviceActions
-    let scrcpy: ScrcpyController?
+/// Merges adb and companion devices for `--transport auto`. Serial-specific
+/// calls route by serial: `companion:<id>` goes to the companion client,
+/// everything else goes to adb. Pair/connect/mDNS stay adb-only (the
+/// companion equivalents live under `motomirrorctl companion ...`).
+struct MergedDeviceService: ADBServicing {
+    let adb: any ADBServicing
+    let companion: CompanionClient
 
+    private func service(for serial: String) -> any ADBServicing {
+        CompanionProtocol.isCompanionSerial(serial) ? companion : adb
+    }
+
+    func version() async throws -> String { try await adb.version() }
+
+    func devices() async throws -> [AndroidDevice] {
+        var all = try await adb.devices()
+        all += (try? await companion.devices()) ?? []
+        return DeviceListNormalizer.normalize(all)
+    }
+
+    func details(for serial: String) async throws -> DeviceDetails {
+        try await service(for: serial).details(for: serial)
+    }
+
+    func screenshot(serial: String) async throws -> Data {
+        try await service(for: serial).screenshot(serial: serial)
+    }
+
+    func pair(host: String, port: Int, code: String) async throws -> String {
+        try await adb.pair(host: host, port: port, code: code)
+    }
+
+    func connect(host: String, port: Int) async throws -> String {
+        try await adb.connect(host: host, port: port)
+    }
+
+    func mdnsServices() async throws -> [ADBMDNSService] {
+        try await adb.mdnsServices()
+    }
+
+    func disconnect(host: String, port: Int) async throws {
+        try await adb.disconnect(host: host, port: port)
+    }
+
+    func enableTCPIP(serial: String, port: Int) async throws {
+        try await adb.enableTCPIP(serial: serial, port: port)
+    }
+
+    func sendKey(_ key: String, to serial: String) async throws {
+        try await service(for: serial).sendKey(key, to: serial)
+    }
+
+    func isReady(serial: String) async -> Bool {
+        await service(for: serial).isReady(serial: serial)
+    }
+}
+
+/// Merges adb and companion device actions for `--transport auto`.
+struct MergedDeviceActions: DeviceActing {
+    let adb: DeviceActions
+    let companion: CompanionDeviceActions
+
+    private func actions(for serial: String) -> any DeviceActing {
+        CompanionProtocol.isCompanionSerial(serial) ? companion : adb
+    }
+
+    func packages(serial: String, includeSystem: Bool) async throws -> [InstalledApp] {
+        try await actions(for: serial).packages(serial: serial, includeSystem: includeSystem)
+    }
+
+    func foregroundApp(serial: String) async throws -> ForegroundApp? {
+        try await actions(for: serial).foregroundApp(serial: serial)
+    }
+
+    func launchApp(serial: String, package: String) async throws -> String {
+        try await actions(for: serial).launchApp(serial: serial, package: package)
+    }
+
+    func stopApp(serial: String, package: String) async throws {
+        try await actions(for: serial).stopApp(serial: serial, package: package)
+    }
+
+    func install(serial: String, apk: String) async throws -> String {
+        try await actions(for: serial).install(serial: serial, apk: apk)
+    }
+
+    func uninstall(serial: String, package: String) async throws -> String {
+        try await actions(for: serial).uninstall(serial: serial, package: package)
+    }
+
+    func openURL(serial: String, url: String) async throws {
+        try await actions(for: serial).openURL(serial: serial, url: url)
+    }
+
+    func hierarchy(serial: String) async throws -> UIHierarchy {
+        try await actions(for: serial).hierarchy(serial: serial)
+    }
+
+    func tap(serial: String, x: Int, y: Int) async throws {
+        try await actions(for: serial).tap(serial: serial, x: x, y: y)
+    }
+
+    func swipe(serial: String, x1: Int, y1: Int, x2: Int, y2: Int, durationMS: Int) async throws {
+        try await actions(for: serial).swipe(serial: serial, x1: x1, y1: y1, x2: x2, y2: y2, durationMS: durationMS)
+    }
+
+    func inputText(serial: String, text: String) async throws {
+        try await actions(for: serial).inputText(serial: serial, text: text)
+    }
+
+    func key(serial: String, key: String) async throws {
+        try await actions(for: serial).key(serial: serial, key: key)
+    }
+
+    func push(serial: String, local: String, remote: String) async throws -> String {
+        try await actions(for: serial).push(serial: serial, local: local, remote: remote)
+    }
+
+    func pull(serial: String, remote: String, local: String) async throws -> String {
+        try await actions(for: serial).pull(serial: serial, remote: remote, local: local)
+    }
+
+    func listFiles(serial: String, remote: String) async throws -> [String] {
+        try await actions(for: serial).listFiles(serial: serial, remote: remote)
+    }
+
+    func shell(serial: String, command: String, timeout: TimeInterval) async throws -> ProcessOutput {
+        try await actions(for: serial).shell(serial: serial, command: command, timeout: timeout)
+    }
+
+    func wake(serial: String) async throws {
+        try await actions(for: serial).wake(serial: serial)
+    }
+
+    func sleep(serial: String) async throws {
+        try await actions(for: serial).sleep(serial: serial)
+    }
+
+    func rotate(serial: String, rotation: Int) async throws {
+        try await actions(for: serial).rotate(serial: serial, rotation: rotation)
+    }
+
+    func volume(serial: String) async throws -> VolumeInfo {
+        try await actions(for: serial).volume(serial: serial)
+    }
+
+    func setVolume(serial: String, level: Int) async throws {
+        try await actions(for: serial).setVolume(serial: serial, level: level)
+    }
+
+    func logcat(serial: String, lines: Int) async throws -> String {
+        try await actions(for: serial).logcat(serial: serial, lines: lines)
+    }
+
+    func waitForApp(serial: String, package: String, timeout: TimeInterval) async throws {
+        try await actions(for: serial).waitForApp(serial: serial, package: package, timeout: timeout)
+    }
+}
+
+actor AgentToolbox {
+    /// Protocol-typed so the same toolbox works over adb or the companion
+    /// app. The 27 MCP tool names and schemas do not change; tools with no
+    /// companion equivalent (shell, logcat, install, push/pull) fail with a
+    /// clear `isError` naming the limitation.
+    let client: any ADBServicing
+    let actions: any DeviceActing
+    let scrcpy: (any ScrcpyControlling)?
+    let companionMirror: CompanionMirrorController?
+    let transport: CompanionTransportMode
+
+    /// ADB-only toolbox (the original behaviour).
     init(adbURL: URL, scrcpyURL: URL?) {
-        client = ADBClient(adbURL: adbURL, runner: ProcessRunner())
-        actions = DeviceActions(adbURL: adbURL, runner: ProcessRunner())
+        transport = .adb
+        companionMirror = nil
+        let runner = ProcessRunner()
+        client = ADBClient(adbURL: adbURL, runner: runner)
+        actions = DeviceActions(adbURL: adbURL, runner: runner)
         if let scrcpyURL {
-            scrcpy = ScrcpyController(scrcpyURL: scrcpyURL, adbURL: adbURL, runner: ProcessRunner())
+            scrcpy = ScrcpyController(scrcpyURL: scrcpyURL, adbURL: adbURL, runner: runner)
+        } else {
+            scrcpy = nil
+        }
+    }
+
+    /// Companion-only toolbox: no adb, no scrcpy.
+    init(companionClient: CompanionClient) {
+        transport = .companion
+        client = companionClient
+        actions = CompanionDeviceActions(client: companionClient)
+        let mirror = CompanionMirrorController(client: companionClient)
+        companionMirror = mirror
+        scrcpy = mirror
+    }
+
+    /// Auto toolbox: adb and companion merged; routing is by serial.
+    init(adbURL: URL, scrcpyURL: URL?, companionClient: CompanionClient) {
+        transport = .auto
+        let runner = ProcessRunner()
+        let adbClient = ADBClient(adbURL: adbURL, runner: runner)
+        client = MergedDeviceService(adb: adbClient, companion: companionClient)
+        actions = MergedDeviceActions(
+            adb: DeviceActions(adbURL: adbURL, runner: runner),
+            companion: CompanionDeviceActions(client: companionClient)
+        )
+        companionMirror = CompanionMirrorController(client: companionClient)
+        if let scrcpyURL {
+            scrcpy = ScrcpyController(scrcpyURL: scrcpyURL, adbURL: adbURL, runner: runner)
         } else {
             scrcpy = nil
         }
@@ -64,8 +261,7 @@ actor AgentToolbox {
             AgentToolSpec(name: "volume", description: "Get or set media volume.", inputSchema: schema([("serial", serial), ("action", ["type": "string", "enum": ["get", "set"]]), ("level", ["type": "integer"])], required: ["action"])),
             AgentToolSpec(name: "logcat", description: "Read recent logcat lines.", inputSchema: schema([("serial", serial), ("lines", ["type": "integer"])])),
             AgentToolSpec(name: "wait_for_app", description: "Wait until a package is foreground.", inputSchema: schema([("serial", serial), ("package", ["type": "string"]), ("timeout", ["type": "number"])], required: ["package"])),
-            AgentToolSpec(name: "mirror_start", description: "Start a mirror session.", inputSchema: schema([("serial", serial), ("preset", ["type": "string", "enum": ["quality", "balanced", "batterySaver"]])])),
-            AgentToolSpec(name: "mirror_stop", description: "Stop the current mirror session.", inputSchema: schema([])),
+            AgentToolSpec(name: "mirror_start", description: "Start a mirror session.", inputSchema: schema([("serial", serial), ("preset", ["type": "string", "enum": ["quality", "balanced", "batterySaver"]])])),            AgentToolSpec(name: "mirror_stop", description: "Stop the current mirror session.", inputSchema: schema([])),
             AgentToolSpec(name: "mirror_status", description: "Return mirror session status.", inputSchema: schema([]))
         ]
     }
@@ -209,18 +405,21 @@ actor AgentToolbox {
                 )
                 return .init(text: "App is foreground")
             case "mirror_start":
-                guard let scrcpy else { throw MotoMirrorError.toolMissing("scrcpy") }
                 let preset = MirrorPreset(rawValue: (arguments["preset"] as? String) ?? "balanced") ?? .balanced
                 guard let options = preset.options else {
                     throw MotoMirrorError.invalidInput("Custom preset has no fixed options.")
                 }
-                try await scrcpy.start(serial: serial, options: options, recordPath: nil)
+                guard let controller = mirrorController(for: serial) else {
+                    throw MotoMirrorError.toolMissing("scrcpy")
+                }
+                try await controller.start(serial: serial, options: options, recordPath: nil)
                 return .init(text: "Mirror started with \(preset.rawValue)")
             case "mirror_stop":
                 await scrcpy?.stop()
+                await companionMirror?.stop()
                 return .init(text: "Mirror stopped")
             case "mirror_status":
-                return .init(text: try encode(await scrcpy?.status() ?? ScrcpyStatus()))
+                return .init(text: try encode(await mirrorStatus()))
             default:
                 throw MotoMirrorError.invalidInput("Unknown tool \(name).")
             }
@@ -229,12 +428,40 @@ actor AgentToolbox {
         }
     }
 
+    /// The mirror controller for a serial: the companion controller for
+    /// `companion:<id>` serials, scrcpy otherwise.
+    private func mirrorController(for serial: String) -> (any ScrcpyControlling)? {
+        if CompanionProtocol.isCompanionSerial(serial), let companionMirror {
+            return companionMirror
+        }
+        return scrcpy
+    }
+
+    private func mirrorStatus() async -> ScrcpyStatus {
+        if let companionMirror {
+            let companionStatus = await companionMirror.status()
+            if companionStatus.state != .idle { return companionStatus }
+        }
+        return await scrcpy?.status() ?? ScrcpyStatus()
+    }
+
+    /// Transport-aware serial resolution. Previously this took the first
+    /// `.device`-state device with no transport check, so a companion-mode
+    /// MCP call could resolve to an adb phone (or vice versa).
     private func resolveSerial(_ requested: String?) async throws -> String {
         if let requested = requested?.trimmingCharacters(in: .whitespaces), !requested.isEmpty {
             return requested
         }
         let devices = try await client.devices()
-        guard let device = devices.first(where: { $0.state == .device }) else {
+        let usable = devices.filter { device in
+            guard device.state == .device else { return false }
+            switch transport {
+            case .companion: return device.transport == .companion
+            case .adb: return device.transport != .companion
+            case .auto: return true
+            }
+        }
+        guard let device = usable.first else {
             throw MotoMirrorError.deviceNotFound("any device")
         }
         return device.serial
