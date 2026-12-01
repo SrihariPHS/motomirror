@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [main]
 
+# Only the latest run for a branch proceeds; older queued runs are cancelled.
+# (The 30-file upload landed as many small commits, which backed the queue up.)
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   macos:
     name: macOS Swift build and test
@@ -31,8 +37,16 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      # NOTE: android-actions/setup-android@v3 was removed: it failed with
+      # "Failed to find package 'tools'" (sdkmanager exit 1) because it tries
+      # to install the obsolete `tools` SDK package. GitHub's ubuntu runners
+      # already ship an Android SDK (ANDROID_SDK_ROOT), so install the two
+      # packages the app needs directly with the preinstalled cmdline-tools.
+      - name: Install Android SDK packages
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0"
       - name: Build debug APK
         working-directory: android
         run: ./gradlew :app:assembleDebug --no-daemon
