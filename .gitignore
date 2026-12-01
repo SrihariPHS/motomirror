@@ -6,3 +6,7 @@ verification/*.png
 verification/*.json
 .DS_Store
 artifacts/
+android/.gradle/
+android/app/build/
+android/build/
+android/local.properties
