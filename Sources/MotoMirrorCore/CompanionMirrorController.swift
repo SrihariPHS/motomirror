@@ -52,6 +52,7 @@ public actor CompanionMirrorController: ScrcpyControlling {
     #if canImport(AVFoundation)
     private var assetWriter: AVAssetWriter?
     private var writerInput: AVAssetWriterInput?
+    private var writerInputAdaptor: AVAssetWriterInputPixelBufferAdaptor?
     private var writerSessionStarted = false
     #endif
 
@@ -291,13 +292,13 @@ public actor CompanionMirrorController: ScrcpyControlling {
             let height = CVPixelBufferGetHeight(pixelBuffer)
             setupRecording(path: recordPath, width: width, height: height)
         }
-        guard let input = writerInput, let writer = assetWriter else { return }
+        guard let adaptor = writerInputAdaptor, let writer = assetWriter else { return }
         if !writerSessionStarted {
             writer.startSession(atSourceTime: pts)
             writerSessionStarted = true
         }
-        guard input.isReadyForMoreMediaData else { return }
-        input.append(pixelBuffer, withPresentationTime: pts)
+        guard adaptor.assetWriterInput.isReadyForMoreMediaData else { return }
+        adaptor.append(pixelBuffer, withPresentationTime: pts)
     }
 
     private func setupRecording(path: String, width: Int, height: Int) {
@@ -322,6 +323,9 @@ public actor CompanionMirrorController: ScrcpyControlling {
             writer.startWriting()
             assetWriter = writer
             writerInput = input
+            writerInputAdaptor = AVAssetWriterInputPixelBufferAdaptor(
+                assetWriterInput: input, sourcePixelBufferAttributes: nil
+            )
             writerSessionStarted = false
             appendLog("Recording companion mirror to \(path).")
         } catch {
@@ -340,6 +344,7 @@ public actor CompanionMirrorController: ScrcpyControlling {
         }
         assetWriter = nil
         writerInput = nil
+        writerInputAdaptor = nil
         writerSessionStarted = false
     }
     #else
