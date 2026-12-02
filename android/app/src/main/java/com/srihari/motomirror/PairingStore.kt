@@ -45,6 +45,18 @@ class PairingStore(context: Context) {
     fun clearToken() { prefs.edit().remove("token").apply() }
     fun isPaired(): Boolean = getToken() != null
 
+    /**
+     * FCM registration token (protocol §2.1/§2.7), stored in the same
+     * encrypted prefs under "fcm_token". Present only when Firebase is
+     * configured and a token has been issued; null otherwise — absence is
+     * never an error. Written by FcmManager (fetch on start) and by
+     * MotoMirrorMessagingService.onNewToken (rotation); read by
+     * CompanionServer so hello_result / pair_result can report it to the Mac.
+     */
+    fun getFcmToken(): String? = prefs.getString("fcm_token", null)
+    fun setFcmToken(token: String) { prefs.edit().putString("fcm_token", token).apply() }
+    fun clearFcmToken() { prefs.edit().remove("fcm_token").apply() }
+
     fun deviceId(): String {
         var id = plain.getString("device_id", null)
         if (id == null) {

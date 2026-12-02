@@ -75,6 +75,7 @@ class MirrorService : Service() {
     private var watchdogJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var screenOffIntent: Intent? = null
+    private var relayClient: RelayClient? = null
 
     @Volatile private var mirroring = false
     val isMirroring: Boolean get() = mirroring
@@ -98,8 +99,39 @@ class MirrorService : Service() {
         startForegroundWithType()
         server?.start(Protocol.PORT)
         discovery.start(Protocol.PORT)
+        startRelayIfConfigured()
         startWatchdog()
         Log.i(TAG, "service started, listening on ${Protocol.PORT}")
+    }
+
+    /**
+     * Relay transport (protocol §2.8): when a relay URL is configured AND
+     * the phone is paired, dial the relay and hold the connection. Called
+     * on every service start — boot/app-launch and the FCM-wake start
+     * alike — and again when a pairing token is issued (see [onPaired]).
+     * Idempotent: a running client is left alone. When no relay URL is
+     * configured, or the phone is not paired yet, nothing dials out.
+     */
+    fun startRelayIfConfigured() {
+        if (relayClient != null) return
+        val srv = server ?: return
+        val endpoint = RelayConfig.parse(BuildConfig.RELAY_URL) ?: return
+        val token = store.getToken()
+        if (token == null) {
+            Log.i(TAG, "relay configured but phone is not paired; relay disabled until pairing")
+            return
+        }
+        relayClient = RelayClient(srv, { store.getToken() }, endpoint).also { it.start() }
+        Log.i(TAG, "relay client started for ${endpoint.host}")
+    }
+
+    /**
+     * Called by [CompanionServer] when `pair` issues a fresh token: the
+     * service may have started unpaired (relay held off), and the relay
+     * can dial now without waiting for a service restart.
+     */
+    fun onPaired() {
+        startRelayIfConfigured()
     }
 
     private fun createNotificationChannel() {
@@ -135,6 +167,7 @@ class MirrorService : Service() {
             // Re-assert foreground + listener after a restart.
             server?.start(Protocol.PORT)
             discovery.start(Protocol.PORT)
+            startRelayIfConfigured()
         }
         if (intent?.hasExtra(EXTRA_CAPTURE_DATA) == true) {
             val code = intent.getIntExtra(EXTRA_CAPTURE_RESULT_CODE, 0)
@@ -287,6 +320,8 @@ class MirrorService : Service() {
     override fun onDestroy() {
         stopMirrorInternal()
         watchdogJob?.cancel()
+        relayClient?.stop()
+        relayClient = null
         discovery.stop()
         server?.stop()
         capture.release()

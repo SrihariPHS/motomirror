@@ -63,6 +63,36 @@ object WsFrame {
 
     fun encodeText(text: String): ByteArray = encode(OP_TEXT, text.toByteArray(Charsets.UTF_8))
     fun encodeBinary(payload: ByteArray): ByteArray = encode(OP_BINARY, payload)
+
+    /**
+     * Encode one frame with a mask (RFC 6455 §5.1: frames sent by a client
+     * MUST be masked; a server — e.g. the nhooyr/websocket relay — rejects
+     * unmasked client frames). The relay client ([RelayClient]) sends via
+     * this; the direct server path keeps using unmasked [encode].
+     * [mask] is supplied by tests for determinism; a random mask is
+     * generated when omitted.
+     */
+    fun encodeMasked(opcode: Int, payload: ByteArray, mask: ByteArray? = null): ByteArray {
+        val m = mask ?: ByteArray(4).also { java.security.SecureRandom().nextBytes(it) }
+        require(m.size == 4) { "mask must be 4 bytes" }
+        val out = ByteArrayOutputStream()
+        out.write((0x80) or (opcode and 0x0F))
+        val len = payload.size
+        when {
+            len < 126 -> out.write(0x80 or len)
+            len <= 0xFFFF -> { out.write(0x80 or 126); out.write(len shr 8); out.write(len and 0xFF) }
+            else -> {
+                out.write(0x80 or 127)
+                for (i in 7 downTo 0) out.write((len.toLong() shr (8 * i)).toInt() and 0xFF)
+            }
+        }
+        out.write(m)
+        for (i in payload.indices) out.write(payload[i].toInt() xor m[i % 4].toInt())
+        return out.toByteArray()
+    }
+
+    fun encodeMaskedText(text: String): ByteArray = encodeMasked(OP_TEXT, text.toByteArray(Charsets.UTF_8))
+    fun encodeMaskedBinary(payload: ByteArray): ByteArray = encodeMasked(OP_BINARY, payload)
     fun encodePing(payload: ByteArray = ByteArray(0)): ByteArray = encode(OP_PING, payload)
     fun encodePong(payload: ByteArray): ByteArray = encode(OP_PONG, payload)
     fun encodeClose(code: Int = 1000, reason: String = ""): ByteArray {

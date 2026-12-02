@@ -56,6 +56,65 @@ class CompanionServer(
 
     var pairingUi: PairingUi? = null
 
+    /**
+     * Outbound sink for frames that must go back through the relay instead
+     * of a direct socket (protocol §2.8). Set by [RelayClient] while its
+     * relay connection is up; null otherwise. Replies to relay frames and
+     * broadcasts (events, video, screenshots) go through this sink as
+     * well as to any direct sockets, so the relay path speaks
+     * motomirror-companion/1 exactly as the direct path.
+     */
+    interface RelaySink {
+        fun sendText(text: String)
+        fun sendBinary(payload: ByteArray)
+    }
+
+    @Volatile var relaySink: RelaySink? = null
+
+    /** Auth state of the single relay session (false until its hello is accepted). Reset on connect. */
+    @Volatile private var relayAuthed = false
+
+    /** Called by [RelayClient] when its relay connection is up (after relay_hello). */
+    fun onRelayConnected() { relayAuthed = false }
+
+    /**
+     * Relay-side entry point: handle one text frame arriving via the relay
+     * through the SAME dispatch as a direct socket ([dispatch]), tracking
+     * the relay session's auth state the same way [handleClient] tracks a
+     * direct socket's. Returns the text reply, or null when no reply is
+     * owed (e.g. `bye`, `keyframe`, unknown type). The caller sends the
+     * reply back through the relay.
+     */
+    suspend fun handleRelayText(text: String): String? {
+        lastMessageAt = System.currentTimeMillis()
+        val reply = dispatch(text, relayAuthed)
+        if (isHelloMessage(text)) relayAuthed = store.isPaired() && helloAuthed(text)
+        return reply
+    }
+
+    /**
+     * True when a reply is an auth failure — the session must be dropped
+     * (protocol §1: the phone closes the socket on auth failure). The
+     * relay client closes its relay connection; re-dialling lets the Mac
+     * pair / retry hello over a fresh relay session.
+     */
+    fun isAuthFailureReply(reply: String?): Boolean {
+        if (reply == null) return false
+        return try {
+            Protocol.parseRequest(reply).obj.str("error") == Protocol.Err.NOT_AUTHORIZED
+        } catch (_: Exception) { false }
+    }
+
+    /** Called by [RelayClient] when its relay connection drops. Stops any running mirror, as a direct disconnect does. */
+    fun onRelayDisconnected() {
+        relayAuthed = false
+        service.onClientDisconnected()
+    }
+
+    private fun isHelloMessage(text: String): Boolean {
+        return try { Protocol.parseRequest(text).type == "hello" } catch (_: Exception) { false }
+    }
+
     private var serverSocket: ServerSocket? = null
     private var acceptJob: Job? = null
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -234,7 +293,7 @@ class CompanionServer(
             token != stored ->
                 Protocol.err("hello_result", req, Protocol.Err.NOT_AUTHORIZED,
                     "Pairing token rejected.")
-            else -> Protocol.helloResult(req, DeviceInfo.build(context, store.deviceId()), isLocked())
+            else -> Protocol.helloResult(req, DeviceInfo.build(context, store.deviceId()), isLocked(), store.getFcmToken())
         }
     }
 
@@ -252,7 +311,11 @@ class CompanionServer(
         val token = PairingToken.generate()
         store.setToken(token)
         pairingUi?.onPaired()
-        return Protocol.pairResult(req, token)
+        // The phone may have started unpaired (relay held off until a
+        // token exists, protocol §2.8): a fresh token means the relay can
+        // dial now without waiting for a service restart.
+        service.onPaired()
+        return Protocol.pairResult(req, token, store.getFcmToken())
     }
 
     private suspend fun onStartMirror(req: Request): String {
@@ -470,7 +533,7 @@ class CompanionServer(
         return km.isKeyguardLocked
     }
 
-    /** Send a text event to all connected clients (best effort). */
+    /** Send a text event to all connected clients (best effort), direct and relay. */
     fun broadcastEvent(text: String) {
         for (socket in clients) {
             try {
@@ -479,9 +542,10 @@ class CompanionServer(
                 }
             } catch (_: Exception) {}
         }
+        try { relaySink?.sendText(text) } catch (_: Exception) {}
     }
 
-    /** Send a binary frame to all connected clients (video / screenshot). */
+    /** Send a binary frame to all connected clients (video / screenshot), direct and relay. */
     fun broadcastBinary(payload: ByteArray) {
         for (socket in clients) {
             try {
@@ -490,6 +554,7 @@ class CompanionServer(
                 }
             } catch (_: Exception) {}
         }
+        try { relaySink?.sendBinary(payload) } catch (_: Exception) {}
     }
 
     fun sendBinaryToAll(payload: ByteArray) = broadcastBinary(payload)

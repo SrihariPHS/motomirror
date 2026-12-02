@@ -68,6 +68,10 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         topActivity = this
         MirrorService.start(this)
+        // FCM wake (protocol §2.7): fetch + store the registration token so
+        // hello/pair can report it to the Mac. Guarded no-op when Firebase
+        // is unconfigured, and failure-tolerant — never blocks startup.
+        try { FcmManager.fetchAndStoreToken(this, PairingStore(this)) } catch (_: Exception) { }
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -155,11 +159,19 @@ class MainActivity : Activity() {
         tokenView.text = if (store?.isPaired() == true) "Paired with a Mac ✓ (token stored${if (store.usedEncrypted) " encrypted" else " — PLAIN, see README"})"
             else "Not paired yet — enter the code above on the Mac."
         val pm = getSystemService(POWER_SERVICE) as PowerManager
+        val fcmStatus = try {
+            when {
+                store?.getFcmToken() != null -> "✓ token stored (Mac can wake via FCM)"
+                FcmManager.isConfigured(this) -> "… configured, waiting for token"
+                else -> "not configured — direct connect only (see README)"
+            }
+        } catch (_: Exception) { "unknown" }
         val checks = listOf(
             "Screen capture: " + checkMark(captureGranted()),
             "Accessibility service: " + checkMark(InputService.isEnabled(this)),
             "Battery optimisation exemption: " + checkMark(pm.isIgnoringBatteryOptimizations(packageName)),
-            "Usage access (PACKAGE_USAGE_STATS): " + checkMark(usageAccessGranted())
+            "Usage access (PACKAGE_USAGE_STATS): " + checkMark(usageAccessGranted()),
+            "FCM wake: $fcmStatus"
         )
         checklistView.text = "Setup checklist:\n" + checks.joinToString("\n") { "  $it" }
     }

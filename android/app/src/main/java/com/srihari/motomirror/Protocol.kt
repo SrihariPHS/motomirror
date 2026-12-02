@@ -69,11 +69,30 @@ object Protocol {
         return Json.stringify(Obj(m))
     }
 
-    fun helloResult(req: Request?, device: Obj, locked: Boolean): String =
-        ok("hello_result", req, mapOf("device" to device, "locked" to Bool(locked)))
+    /**
+     * Successful hello_result (protocol §2.1). [fcmToken] is included as
+     * `fcm_token` only when non-null and non-empty — i.e. only when FCM is
+     * configured and a token has been issued. Absent otherwise; absence is
+     * never an error.
+     */
+    fun helloResult(req: Request?, device: Obj, locked: Boolean, fcmToken: String? = null): String {
+        val extra = LinkedHashMap<String, JsonValue>()
+        extra["device"] = device
+        extra["locked"] = Bool(locked)
+        if (!fcmToken.isNullOrEmpty()) extra["fcm_token"] = Str(fcmToken)
+        return ok("hello_result", req, extra)
+    }
 
-    fun pairResult(req: Request?, token: String): String =
-        ok("pair_result", req, mapOf("token" to Str(token)))
+    /**
+     * Successful pair_result (protocol §2.1). [fcmToken] is included as
+     * `fcm_token` only when non-null and non-empty, same rule as helloResult.
+     */
+    fun pairResult(req: Request?, token: String, fcmToken: String? = null): String {
+        val extra = LinkedHashMap<String, JsonValue>()
+        extra["token"] = Str(token)
+        if (!fcmToken.isNullOrEmpty()) extra["fcm_token"] = Str(fcmToken)
+        return ok("pair_result", req, extra)
+    }
 
     fun pong(req: Request?, t: Long): String {
         val m = LinkedHashMap<String, JsonValue>()
