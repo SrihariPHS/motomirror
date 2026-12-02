@@ -1,0 +1,4 @@
+# MotoMirror relay URL (protocol §2.8) — copy to relay.properties and fill in your own relay.
+# relay.properties is gitignored and never committed; without it the relay is disabled.
+# The host below is a placeholder (the .invalid TLD never resolves) — put your real relay host here.
+relay.url=wss://relay.example.invalid/mirror
