@@ -126,6 +126,7 @@ configured) and try again.
 
 | Symptom | Fix |
 |---|---|
+| App says "keeps stopping" on launch | The service used to start as a mediaProjection foreground service before screen capture was granted; Android 14 rejects that and kills the app. Fixed — install the latest APK (the service is dataSync while idle and only becomes mediaProjection while a mirror is actually running). If it still crashes, note the phone's Android version (Settings → About phone) and report it. |
 | Mac cannot find the phone | Same Wi-Fi network, or both on Tailscale? Check the phone's IP in the app status line; try `ws://<ip>:17431/mirror` directly. VPNs other than Tailscale can block LAN discovery. |
 | `not_paired` on every connect | The Mac has no token. Pair again (§3). |
 | `not_authorized` | Token mismatch — the phone was re-paired or its data cleared. Pair again. |
