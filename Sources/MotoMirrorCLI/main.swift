@@ -1079,7 +1079,7 @@ enum CLI {
                 writeStandardOutput(woken ? "Phone answered." : "Phone did not answer.")
                 return woken ? 0 : 1
             }
-            let woken = await CompanionWake.wakeStored(client: client)
+            let woken = await CompanionWake.wakeStored(client: client, useFCM: true, useRelay: true)
             writeStandardOutput(
                 woken ? "Phone answered." : "No stored endpoint, or the phone did not answer."
             )
