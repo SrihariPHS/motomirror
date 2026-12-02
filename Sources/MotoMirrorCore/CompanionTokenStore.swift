@@ -45,7 +45,7 @@ public final class KeychainCompanionTokenStore: CompanionTokenStore, Sendable {
     }
 
     public func save(token: String, for deviceID: String) async throws {
-        try save(tokenString: token, account: deviceID)
+        try await save(tokenString: token, account: deviceID)
     }
 
     public func deleteToken(for deviceID: String) async {
@@ -58,7 +58,7 @@ public final class KeychainCompanionTokenStore: CompanionTokenStore, Sendable {
     }
 
     public func save(fcmToken: String, for deviceID: String) async throws {
-        try save(tokenString: fcmToken, account: "\(deviceID):fcm")
+        try await save(tokenString: fcmToken, account: "\(deviceID):fcm")
     }
 
     public func deleteFcmToken(for deviceID: String) async {
