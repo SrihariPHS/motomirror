@@ -171,6 +171,11 @@ public actor CompanionSession {
         deviceInfo = device
         locked = result.locked ?? false
         lastActivity = Date()
+        // FCM token (protocol §2.1): store it whenever the phone sends a
+        // newer one; absence is not an error and never fails the session.
+        if let fcmToken = result.fcmToken, !fcmToken.isEmpty {
+            try? await tokenStore.save(fcmToken: fcmToken, for: device.id)
+        }
 
         heartbeatTask = Task { [weak self] in
             guard let self else { return }
@@ -426,7 +431,7 @@ public actor CompanionSession {
 /// this exactly like `ADBClient`; the transport underneath is a WebSocket to
 /// the phone instead of the `adb` binary.
 public actor CompanionClient: ADBServicing {
-    private static let connectTimeout: TimeInterval = 8
+    public static let connectTimeout: TimeInterval = 8
 
     private let socketFactory: any CompanionWebSocketFactory
     private let tokenStore: any CompanionTokenStore
@@ -564,6 +569,12 @@ public actor CompanionClient: ADBServicing {
             throw MotoMirrorError.deviceNotFound("\(host):\(port)")
         }
         try await tokenStore.save(token: token, for: info.id)
+        // FCM token from pair_result (protocol §2.1): store it once the
+        // device id is known. The follow-up hello stores it again if the
+        // phone sends a newer one; absence is not an error.
+        if let fcmToken = pairData.fcmToken, !fcmToken.isEmpty {
+            try? await tokenStore.save(fcmToken: fcmToken, for: info.id)
+        }
         sessions[CompanionProtocol.serial(forDeviceID: info.id)] = pairedSession
         updateEndpoint(CompanionEndpoint(
             host: address.host,
@@ -591,6 +602,55 @@ public actor CompanionClient: ADBServicing {
             lastSeen: Date()
         ))
         return "Connected to \(info.model ?? info.id) at \(host):\(port)."
+    }
+
+    /// Connects via the relay (protocol §2.8): dials the relay, sends
+    /// `relay_hello` with the stored pairing token, then runs the session
+    /// `hello` over the bridged socket. `timeout` bounds the `hello` —
+    /// which is also the wait for the phone to dial in and pair; if the
+    /// phone never arrives, this throws (cleanly) instead of hanging.
+    /// Throws when there is no stored pairing token for the device.
+    public func connectViaRelay(
+        relayURL: URL,
+        endpoint: CompanionEndpoint,
+        timeout: TimeInterval = CompanionClient.connectTimeout
+    ) async throws -> String {
+        guard let deviceID = endpoint.deviceID else {
+            throw CompanionError(
+                code: .badInput,
+                message: "The relay needs a paired device id to look up its pairing token."
+            )
+        }
+        guard let token = await tokenStore.token(for: deviceID), !token.isEmpty else {
+            throw CompanionError(
+                code: .badInput,
+                message: "No pairing token is stored for this device, so the relay cannot pair this Mac."
+            )
+        }
+        let socket = try await RelayConnector(socketFactory: socketFactory)
+            .connect(url: relayURL, token: token)
+        do {
+            let session = try await openSession(
+                endpoint: endpoint, socket: socket, token: token, timeout: timeout
+            )
+            guard let info = await session.deviceInfo else {
+                throw MotoMirrorError.deviceNotFound(relayURL.host ?? "relay")
+            }
+            sessions[CompanionProtocol.serial(forDeviceID: info.id)] = session
+            updateEndpoint(CompanionEndpoint(
+                host: endpoint.host,
+                port: endpoint.port,
+                deviceID: info.id,
+                model: info.model,
+                lastSeen: Date()
+            ))
+            return "Connected to \(info.model ?? info.id) via the relay."
+        } catch {
+            // The phone never paired (or hello failed): close the relay
+            // socket instead of leaving an unpaired connection hanging.
+            await socket.close()
+            throw error
+        }
     }
 
     public func mdnsServices() async throws -> [ADBMDNSService] {
@@ -681,6 +741,17 @@ public actor CompanionClient: ADBServicing {
         timeout: TimeInterval = 30
     ) async throws -> CompanionSession {
         let socket = try await socketFactory.connect(to: endpoint.url)
+        return try await openSession(endpoint: endpoint, socket: socket, token: token, timeout: timeout)
+    }
+
+    /// Opens a session over an already-connected socket (relay path:
+    /// the socket was dialled by `RelayConnector`).
+    private func openSession(
+        endpoint: CompanionEndpoint,
+        socket: any CompanionWebSocket,
+        token: String? = nil,
+        timeout: TimeInterval = 30
+    ) async throws -> CompanionSession {
         let session = CompanionSession(endpoint: endpoint, socket: socket, tokenStore: tokenStore)
         // When the caller already holds a token (pair flow), persist it
         // before hello so `start()` picks it up.

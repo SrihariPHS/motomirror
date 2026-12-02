@@ -442,6 +442,14 @@ public struct CompanionHelloResult: Decodable, Equatable, Sendable {
     public var message: String?
     public var device: CompanionDeviceInfo?
     public var locked: Bool?
+    /// The phone's FCM registration token, present only when FCM is
+    /// configured on the phone (protocol §2.1/§2.7). Absent otherwise.
+    public var fcmToken: String?
+
+    enum CodingKeys: String, CodingKey {
+        case type, id, ok, error, message, device, locked
+        case fcmToken = "fcm_token"
+    }
 
     public func requireOK() throws {
         guard ok else {
@@ -457,6 +465,14 @@ public struct CompanionPairResult: Decodable, Equatable, Sendable {
     public var error: String?
     public var message: String?
     public var token: String?
+    /// The phone's FCM registration token, present only when FCM is
+    /// configured on the phone (protocol §2.1/§2.7). Absent otherwise.
+    public var fcmToken: String?
+
+    enum CodingKeys: String, CodingKey {
+        case type, id, ok, error, message, token
+        case fcmToken = "fcm_token"
+    }
 
     public func requireOK() throws -> String {
         guard ok else {
