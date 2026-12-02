@@ -12,13 +12,27 @@ the Android-side design.
 
 ## 0. Overview
 
-The phone runs a companion app that sits dormant (a foreground service holding
-one listening socket, no capture, no encoder, no polling) until the Mac calls
-it. The Mac is the client; the phone is the server. One connection carries
+The phone runs a companion app that sits dormant until the Mac calls it.
+There are two wake paths, in order (see §2.7 and §3 step 2):
+
+- **Direct connect (phase 1):** a foreground service holds one listening
+  socket (no capture, no encoder, no polling) and the Mac opens a
+  WebSocket to it. This is the primary path on LAN / tailnet.
+- **Push wake (phase 4, FCM):** no listening service runs at all. The Mac
+  sends a high-priority FCM data message; the phone starts the listening
+  service on receipt, and the Mac then connects exactly as in the direct
+  path. FCM is only the wake-up call — all control and media still flow
+  over the direct WebSocket. FCM is inactive until the user configures
+  Firebase (see `docs/SETUP-COMPANION.md`); without it the app falls
+  back to direct connect only.
+
+The Mac is the client; the phone is the server. One connection carries
 everything: control messages (JSON text frames) and media (binary frames) over
 a single WebSocket. It works unchanged over same-LAN Wi-Fi and over Tailscale
-(the phone's `100.x` address). No port-forwarding, no STUN/TURN, no cloud
-relay.
+(the phone's `100.x` address). When neither is available, the relay
+transport (§2.8) lets both sides dial out to the user's own server
+instead. No port-forwarding, no STUN/TURN, no cloud
+relay for media.
 
 ```
 Mac (client) ── ws://<phone-host>:17431/mirror ──► Phone (server)
@@ -89,8 +103,8 @@ Error codes (short machine codes; `message` is a human-readable sentence):
 | Direction | `type` | Fields | Reply |
 |---|---|---|---|
 | Mac → phone | `hello` | `client: "motomirror-mac/1.0"`, `token?: string`, `want?: ["video", "audio"]` | `hello_result` |
-| Phone → Mac | `hello_result` | `ok`, `device: { id, model, manufacturer, androidVersion, sdk, abi, screen: {width, height, density}, battery: {level, status, temperatureCelsius}, storage: {totalBytes, availableBytes} }`, `locked?: bool` | — |
-| Mac → phone | `pair` | `code: "123456"` | `pair_result { token }` |
+| Phone → Mac | `hello_result` | `ok`, `device: { id, model, manufacturer, androidVersion, sdk, abi, screen: {width, height, density}, battery: {level, status, temperatureCelsius}, storage: {totalBytes, availableBytes} }`, `locked?: bool`, `fcm_token?: string` | — |
+| Mac → phone | `pair` | `code: "123456"` | `pair_result { token, fcm_token? }` |
 | Mac → phone | `ping` | `t: <ms>` | `pong { t }` (same `t`) |
 | Either | `bye` | `reason?: string` | Clean close before socket shutdown. |
 
@@ -106,6 +120,15 @@ Notes:
   phone issues a fresh random token (32 bytes, base64url) and replies
   `pair_result { ok: true, token }`. The Mac stores the token and retries
   `hello` with it.
+- `fcm_token` (phase 4, §2.7): the phone's current FCM registration token,
+  included in `pair_result` and in every successful `hello_result` **only
+  when FCM is configured on the phone** (a `google-services.json` is present
+  and a token has been issued). It is absent otherwise — absence is not an
+  error and never fails pairing or hello. The Mac stores it alongside the
+  pairing token (Keychain, same service, account `<deviceID>:fcm`) and
+  overwrites it whenever a newer one arrives; a rotated token is therefore
+  picked up at the next `hello`. The phone stores its own token in
+  `PairingStore` and refreshes it from `onNewToken`.
 - `hello_result.device` uses exactly the same fields as `DeviceDetails`
   (`Models.swift`) so `CompanionClient.details(for:)` is a direct mapping.
   `locked` reports whether the keyguard is currently secured — the Mac shows
@@ -187,15 +210,135 @@ clear `isError` naming the limitation — never hang, never fake success:
 - `input_key` with an arbitrary `KEYCODE_*` value (see §2.3)
 - `screen` rotation without the `WRITE_SETTINGS` grant
 
+## 2.7 Push wake (FCM, phase 4)
+
+FCM is only the wake-up call. It carries no control or media traffic: it
+tells the phone to start its listening service, and the Mac then connects
+over the ordinary direct WebSocket (§1). The phone needs no listening
+service running at all until a wake arrives.
+
+**Wake message (Mac → FCM HTTP v1 API).** The Mac sends a data-only
+message — no `notification` block, so it is delivered silently:
+
+```json
+{
+  "message": {
+    "token": "<phone FCM registration token>",
+    "data": { "type": "wake", "sender": "motomirror-mac" },
+    "android": { "priority": "high" }
+  }
+}
+```
+
+- `token` is the `fcm_token` the phone registered at pairing / hello
+  (§2.1). The Mac sends to exactly that token — never a topic.
+- `android.priority: "high"` is required: it makes FCM deliver the data
+  message even while the phone is in Doze, and it grants the app the
+  background foreground-service-start exemption while handling it.
+- The Mac authenticates to FCM HTTP v1 with an OAuth2 access token minted
+  from the user's service-account key (RS256 JWT, scope
+  `https://www.googleapis.com/auth/firebase.messaging`). Endpoint:
+  `https://fcm.googleapis.com/v1/projects/{project_id}/messages:send`.
+  The service-account JSON lives outside the repo at
+  `~/.config/motomirror/fcm-service-account.json` on the Mac and is never
+  committed. No FCM server key (legacy API) is used.
+
+**Phone side.** `MotoMirrorMessagingService : FirebaseMessagingService`:
+
+- `onMessageReceived`: if `data["type"] == "wake"`, start `MirrorService`
+  as a foreground service (the same `MirrorService.start()` used at boot).
+  Starting the service when it is already running is a harmless re-assert.
+  Any other `type` is ignored (logged).
+- `onNewToken`: persist the new token in `PairingStore`; the Mac picks it
+  up at the next `hello` (§2.1).
+- FCM is inactive without Firebase config: if no `google-services.json`
+  was bundled, `FirebaseApp` is uninitialised and every FCM access is
+  guarded — the app builds, runs, and pairs exactly as in v1, and wake
+  is direct-connect only.
+
+**Wake order (Mac).** The Mac tries, in order:
+
+1. Direct connect to the stored endpoint (fast path — the service is
+   already listening). If it answers, no push is sent.
+2. If the direct connect fails **and** FCM is configured (a
+   service-account file exists and an FCM token is stored for the
+   device), send the FCM wake push, wait briefly, then retry the direct
+   connect with `ReconnectPolicy` backoff.
+3. If FCM is not configured, direct-connect retries only, and the Mac
+   logs a clear line that FCM wake is not configured.
+
+A failed push (bad token, FCM error) never fails the wake: the Mac logs
+it and keeps retrying the direct connect. An FCM `NotRegistered` error
+means the stored token is stale — the Mac clears it and relies on the
+next `hello` to refresh it.
+
+## 2.8 Relay transport (phase 4)
+
+The relay lets the Mac and the phone reach each other when they are not on
+the same network and Tailscale is not available. Both sides dial **out**
+to the relay; neither side accepts inbound connections, so no ports are
+opened anywhere. It works on mobile data, restricted Wi-Fi, and different
+networks.
+
+- **Relay URL:** configured by the user, never hardcoded in the public
+  repo. Android reads it from `android/relay.properties` (gitignored,
+  `relay.url=wss://…`, see `relay.properties.example`); the Mac reads
+  `~/.config/motomirror/relay.json` (`{"url": "wss://…"}`) or the
+  `MOTOMIRROR_RELAY_URL` env var. Absent on either side = relay disabled
+  on that side. The relay itself is a WebSocket server at
+  `wss://<relay-host>/mirror`, plus `GET /health` → `{"status":"ok"}`.
+- **Handshake:** the first text frame from each client MUST be:
+  ```json
+  {"type":"relay_hello","role":"phone"|"mac","token":"<pairing token>"}
+  ```
+  The relay never forwards `relay_hello`. It pairs connections by token:
+  it computes `SHA-256(token)` as the pairing key and never stores or
+  logs the raw token. When a `phone` and a `mac` with the same key are
+  both connected, it bridges them — every subsequent frame (text or
+  binary) is forwarded unchanged in both directions. Only one pair per
+  token at a time; a new connection for the same role + token replaces
+  the old one (the old one is closed). A connection that is unpaired
+  after 60 s is closed. Max frame sizes are the §1 limits (64 KiB text,
+  4 MiB binary); oversize frames close the connection.
+- **After pairing, the relay is transparent:** the phone and the Mac speak
+  `motomirror-companion/1` exactly as on a direct WebSocket (`hello`,
+  `pair`, `start_mirror`, …). The relay does not parse, store, or log
+  frame contents; it logs only connect / disconnect / pair events, with a
+  truncated key hash (first 8 hex chars).
+- **Phone behaviour:** when `MirrorService` starts and a relay URL is
+  configured, it dials the relay and holds the connection (re-dialling
+  with backoff if it drops). That covers both the boot/app-launch start
+  and the FCM-wake start (§2.7). When no relay URL is configured, the
+  phone never dials out (v1 behaviour).
+- **Mac behaviour (transport selection):** the Mac tries, in order (see
+  §3 step 2): direct (NSD LAN, then Tailscale peer IP, then stored
+  endpoint) → relay (if configured) → FCM wake (if configured) → retry
+  alternating relay and direct with `ReconnectPolicy` backoff. The FCM
+  wake is sent at most once per wake attempt. If neither relay nor FCM
+  is configured, the Mac retries the direct connect only.
+- **Trust model (honest):** the relay sees the pairing token (it must, to
+  pair) and can see and modify the frames it forwards — the companion
+  protocol has no end-to-end encryption in v1. It runs on the user's own
+  server (Mac mini) and is reached only via Cloudflare Tunnel +
+  Cloudflare Access (only the user's email), so exposure is limited to
+  the user's own infrastructure. Do not expose the relay port publicly
+  without Access in front of it. A `wss` (TLS) variant of the companion
+  protocol is future work; the relay leg itself is TLS via Cloudflare
+  (`wss://`).
+
 ## 3. Session lifecycle
 
 1. Mac resolves the phone (stored endpoint, NSD discovery, or Tailscale peer
    IP).
 2. Mac opens the WebSocket. The listening service accepts the connection
    immediately — this is the direct-connect wake path (phase 1). If the
-   service is asleep/killed, the Mac first issues a wake (phase 4: FCM) and
-   retries the connect with backoff (reuse `ReconnectPolicy`: 10 attempts,
-   1 s → 30 s cap).
+   service is asleep/killed, the Mac wakes it and retries the connect
+   with backoff (reuse `ReconnectPolicy`: 10 attempts, 1 s → 30 s cap).
+   The full wake/connect order is: direct (stored endpoint, NSD, or
+   Tailscale peer IP) → relay (§2.8, if a relay URL is configured) →
+   FCM wake (§2.7, if configured — sent at most once per wake attempt)
+   → retry alternating relay and direct with backoff. With neither relay
+   nor FCM configured, the Mac retries the direct connect only.
 3. `hello` (+ token). On `not_paired`, the Mac prompts for the 6-digit
    pairing code shown in the companion app and sends `pair`.
 4. Normal session: `start_mirror` / input / agent calls / `ping` heartbeat
@@ -228,10 +371,17 @@ One-shot capture is awkward: `MediaProjection` needs a live session.
 - Audio (`0x02`, Opus) is phase 2 and optional. The v1 Mac ignores audio
   frames. If Opus proves awkward, a later revision may use AAC instead —
   AAC decodes natively on the Mac via `AVAssetWriter` without extra work.
-- FCM wake is phase 4, not phase 1: it needs a Firebase project and a
-  service-account key the user has not provided. The direct-connect wake
-  (Mac opens a TCP/WebSocket connection to the stored endpoint) is phase 1
-  and is the primary wake path for the LAN/tailnet case.
+- FCM wake is phase 4, **implemented** (see §2.7): the Mac sends a
+  high-priority FCM data message to wake the phone's listening service,
+  and the phone registers its FCM token at pairing / hello. It needs a
+  Firebase project and a service-account key the user provides (see
+  `docs/SETUP-COMPANION.md`); without them the app falls back to the
+  direct-connect wake (phase 1), which stays the primary wake path for
+  the LAN/tailnet case.
+- Relay transport is phase 4, **implemented** (see §2.8, `relay/`): a
+  small WebSocket relay on the user's Mac mini, reached via Cloudflare
+  Tunnel, that pairs the phone and the Mac by pairing token when they
+  cannot reach each other directly. No inbound ports on either side.
 - `wss` (TLS with a self-signed certificate pinned at pairing) is a future
   option before the companion port is ever reachable from the public
   internet. Out of scope for v1.
