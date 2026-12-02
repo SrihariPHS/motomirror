@@ -1860,11 +1860,12 @@ final class AppModel: ObservableObject {
         await refreshDevices()
     }
 
-    /// Direct-connect wake: opens a WebSocket to the stored endpoint.
-    /// Returns true when the phone answered.
+    /// Wakes the companion phone: direct connect first, then the relay
+    /// (if configured), then the FCM push (if configured), then retries
+    /// alternating relay and direct. Returns true when the phone answered.
     func wakeCompanion() async -> Bool {
         guard let client = companionClient else { return false }
-        let woken = await CompanionWake.wakeStored(client: client)
+        let woken = await CompanionWake.wakeStored(client: client, useFCM: true, useRelay: true)
         appendLog(
             woken ? "Companion phone woke." : "Companion phone did not answer.",
             level: woken ? .success : .warning
