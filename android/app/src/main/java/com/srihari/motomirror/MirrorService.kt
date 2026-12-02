@@ -27,6 +27,23 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
+ * Foreground-service type for the current state (protocol §2.1).
+ *
+ * Idle → DATA_SYNC. The service must NOT be a mediaProjection foreground
+ * service while idle: Android 14 throws a SecurityException when a
+ * mediaProjection foreground service is started before the user has granted
+ * screen capture (no MediaProjection exists yet), which crashed the app on
+ * launch. It only becomes a mediaProjection service while a mirror is
+ * actually running, and drops back to dataSync when the mirror stops.
+ *
+ * Pure function of the mirroring flag (no Android framework calls) so it
+ * is unit-testable with plain JUnit.
+ */
+internal fun mirrorForegroundServiceType(mirroring: Boolean): Int =
+    if (mirroring) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+    else ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+
+/**
  * Foreground service (PLAN §2.1). Started on BOOT_COMPLETED and app launch.
  *
  * Idle state: holds the listening socket on port 17431 + NSD registration
@@ -144,7 +161,13 @@ class MirrorService : Service() {
         }
     }
 
-    private fun startForegroundWithType() {
+    /**
+     * (Re)assert the foreground state with the given type ([ServiceInfo]
+     * FOREGROUND_SERVICE_TYPE_* constant). Safe to call when the type does
+     * not change; startForeground with the same id just updates the
+     * notification.
+     */
+    private fun setForegroundType(type: Int) {
         val intent = Intent(this, MainActivity::class.java)
         val pending = PendingIntent.getActivity(this, 0, intent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
@@ -155,11 +178,14 @@ class MirrorService : Service() {
             .setContentIntent(pending)
             .build()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+            startForeground(NOTIFICATION_ID, notification, type)
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
+    }
+
+    private fun startForegroundWithType() {
+        setForegroundType(mirrorForegroundServiceType(mirroring))
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -222,6 +248,9 @@ class MirrorService : Service() {
         virtualDisplay = vd
         currentQuality = quality
         mirroring = true
+        // A MediaProjection exists now, so the service may (and must) be a
+        // mediaProjection foreground service while the mirror runs.
+        setForegroundType(mirrorForegroundServiceType(true))
         if (quality.stayAwake) acquireStayAwakeLock()
         if (quality.screenOff) applyScreenOff(true)
         encoderJob = scope.launch {
@@ -240,6 +269,9 @@ class MirrorService : Service() {
 
     fun stopMirror() {
         stopMirrorInternal()
+        // The MediaProjection is gone, so the mediaProjection type must not
+        // be held any longer — back to the idle type.
+        setForegroundType(mirrorForegroundServiceType(false))
         applyScreenOff(false)
         releaseStayAwakeLock()
     }

@@ -34,7 +34,15 @@ class Discovery(private val context: Context, private val deviceId: String) {
             override fun onUnregistrationFailed(svc: NsdServiceInfo, errorCode: Int) {}
         }
         listener = l
-        manager.registerService(info, NsdManager.PROTOCOL_DNS_SD, l)
+        try {
+            manager.registerService(info, NsdManager.PROTOCOL_DNS_SD, l)
+        } catch (e: Exception) {
+            // NSD can be unavailable on some devices/ROMs; the listener
+            // still works without discovery, so never crash startup for it.
+            android.util.Log.w("Discovery", "NSD registerService failed; discovery disabled", e)
+            listener = null
+            nsd = null
+        }
     }
 
     fun stop() {
