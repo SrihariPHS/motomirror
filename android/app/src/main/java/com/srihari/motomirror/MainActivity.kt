@@ -66,6 +66,16 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Crash capture first: if the last launch died, show its trace
+        // instead of starting the service again — the trace is the evidence
+        // (screenshot it and send it to the Mac). The service is NOT
+        // started on this launch until the report is cleared.
+        CrashReporter.install(this)
+        val lastCrash = CrashReporter.readLastCrash(this)
+        if (lastCrash != null) {
+            showCrashScreen(lastCrash)
+            return
+        }
         topActivity = this
         MirrorService.start(this)
         // FCM wake (protocol §2.7): fetch + store the registration token so
@@ -136,6 +146,53 @@ class MainActivity : Activity() {
         root.addView(rotateButton)
         setContentView(root)
         handler.post(rotateRunnable)
+    }
+
+    /**
+     * Shown instead of the normal screen when the previous launch crashed.
+     * The full trace is on screen so it can be screenshotted and sent to
+     * the Mac; the service is not started until the report is cleared.
+     */
+    private fun showCrashScreen(trace: String) {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(32, 32, 32, 32)
+        }
+        val title = TextView(this).apply {
+            text = "MotoMirror crashed last time — here is why:"
+            textSize = 18f
+        }
+        val traceView = TextView(this).apply {
+            text = trace
+            textSize = 11f
+            setTextIsSelectable(true)
+        }
+        val scroll = android.widget.ScrollView(this).apply {
+            addView(traceView)
+        }
+        val clearButton = Button(this).apply {
+            text = "Clear this report and start MotoMirror"
+            setOnClickListener {
+                CrashReporter.clearLastCrash(this@MainActivity)
+                recreate()
+            }
+        }
+        val shareButton = Button(this).apply {
+            text = "Share this report"
+            setOnClickListener {
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_TEXT, trace)
+                }
+                startActivity(Intent.createChooser(intent, "Share crash report"))
+            }
+        }
+        root.addView(title)
+        root.addView(scroll, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        root.addView(clearButton)
+        root.addView(shareButton)
+        setContentView(root)
     }
 
     override fun onResume() {
