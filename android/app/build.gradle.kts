@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -30,7 +32,7 @@ android {
         // app builds and runs exactly as before. The value is escaped
         // into a Java string literal — a quote or backslash in the file
         // must not break the build.
-        val relayProps = java.util.Properties()
+        val relayProps = Properties()
         val relayFile = rootProject.file("relay.properties")
         if (relayFile.exists()) {
             relayFile.inputStream().use { relayProps.load(it) }
