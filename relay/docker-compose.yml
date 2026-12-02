@@ -1,0 +1,35 @@
+# MotoMirror relay on the Mac mini — relay + Cloudflare Tunnel.
+#
+# How it works:
+#   phone / Mac (anywhere) --wss--> Cloudflare Tunnel (this stack's
+#   cloudflared container) --> relay container (port 8080)
+#   The relay pairs the two sides by pairing token and forwards frames.
+# No ports are opened on the router. Cloudflare Access (set up in the
+# dashboard) means only the user can reach the relay at all.
+#
+# Run from this directory:  docker compose up -d
+# The tunnel's public hostname is configured in the Cloudflare dashboard
+# (see relay/README.md); the token for it lives in .env (see .env.example)
+# and is never committed.
+#
+# Pattern follows ~/workspace/browser-tunnel/docker-compose.yml.
+
+services:
+  relay:
+    build: .
+    restart: unless-stopped
+    ports:
+      # Localhost only — for testing on the mini itself
+      # (http://localhost:8081/health). The public site reaches the relay
+      # through the tunnel, not this port.
+      - "127.0.0.1:8081:8080"
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: "${TUNNEL_TOKEN}"
+      # If the tunnel refuses to connect (QUIC/UDP blocked on this
+      # network), uncomment the next line and restart this service:
+      # TUNNEL_TRANSPORT_PROTOCOL: http2
