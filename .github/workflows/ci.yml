@@ -65,3 +65,28 @@ jobs:
       - name: Run unit tests
         working-directory: android
         run: ./gradlew :app:testDebugUnitTest --no-daemon
+
+  relay:
+    name: Relay server build and test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+      # go.sum is generated locally by `go mod tidy`, but running tidy
+      # first keeps CI green if the pinned module ever drifts.
+      - name: Tidy modules
+        working-directory: relay
+        run: go mod tidy
+      - name: Build
+        working-directory: relay
+        run: go build ./...
+      - name: Vet
+        working-directory: relay
+        run: go vet ./...
+      - name: Test
+        working-directory: relay
+        run: go test ./...
