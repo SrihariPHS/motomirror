@@ -10,3 +10,9 @@ android/.gradle/
 android/app/build/
 android/build/
 android/local.properties
+# Firebase config (FCM wake, protocol §2.7): user-added, per-project secret.
+# Never commit — without it the app builds fine and FCM is simply inactive.
+android/app/google-services.json
+# Relay URL (protocol §2.8): user-added, points at the user's own relay.
+# Never commit — without it the app builds fine and the relay is simply inactive.
+android/relay.properties

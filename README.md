@@ -204,6 +204,32 @@ Caveats:
 
 Full setup details: [docs/SETUP-MOTO-G85.md](docs/SETUP-MOTO-G85.md#7-tailscale-remote-adb).
 
+## Companion app (no wireless debugging)
+
+The companion app (`android/`, package `com.srihari.motomirror`) mirrors the
+phone without ADB or wireless debugging: it captures its own screen with
+MediaProjection and takes input through an AccessibilityService, speaking
+`motomirror-companion/1` over a WebSocket. The Mac app and `motomirrorctl`
+speak the same protocol with a transport picker (direct, relay, or FCM wake).
+
+- **Direct:** the phone listens on port 17431 (LAN or Tailscale).
+- **FCM wake:** the phone can be truly off until a high-priority FCM data
+  message wakes it (needs a Firebase project — only the user can create
+  it; see below).
+- **Relay:** when the two sides cannot reach each other directly, both
+  dial out to a small relay on the Mac mini (`relay/`, Go, Docker) exposed
+  through Cloudflare Tunnel — no inbound ports, no Tailscale needed.
+
+Protocol: [docs/COMPANION-PROTOCOL.md](docs/COMPANION-PROTOCOL.md).
+Phone setup, FCM steps, and relay steps:
+[docs/SETUP-COMPANION.md](docs/SETUP-COMPANION.md).
+Android build and layout: [android/README.md](android/README.md).
+Relay server: [relay/README.md](relay/README.md).
+
+No secrets live in the repo: Firebase config (`google-services.json`),
+the FCM service-account key, and the relay URL all come from gitignored
+user files — see `docs/SETUP-COMPANION.md` §9–§10.
+
 ## Features
 
 - Native SwiftUI device list with USB and wireless transports.
@@ -354,8 +380,12 @@ the delay in seconds between attempts. Every attempt writes a fresh
 ```text
 Sources/MotoMirror       SwiftUI app, windows, views, app state
 Sources/MotoMirrorCore   Models, binary locator, ADB service, scrcpy command
-                         builder, process runner
+                         builder, process runner, companion client (direct,
+                         relay, FCM wake)
 Sources/MotoMirrorCLI    motomirrorctl command line tool
+android                  Companion app (Kotlin): screen capture, input,
+                         FCM wake, relay client
+relay                    Relay server (Go): pairs phone and Mac by token
 Resources                Info.plist and generated app icon
 scripts                  Setup, app packaging, installer, icon, verification
 ```
