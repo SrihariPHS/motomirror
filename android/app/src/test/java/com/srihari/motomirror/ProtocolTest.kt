@@ -105,6 +105,39 @@ class ProtocolTest {
         assertTrue(e.contains("com.android.chrome"))
     }
 
+    @Test fun `helloResult includes fcm_token only when present`() {
+        val device = Json.obj("id" to Json.str("moto-g85-7f3a"), "model" to Json.str("Moto G85"))
+        val r = req("""{"type":"hello","id":"h1","client":"motomirror-mac/1.0","token":"tok"}""")
+        // With a token: present, and the rest of the reply is unchanged.
+        val with = Json.parse(Protocol.helloResult(r, device, false, "fcm:abc123")) as JsonValue.Obj
+        assertEquals("fcm:abc123", with.str("fcm_token"))
+        assertEquals(false, with.bool("locked"))
+        assertEquals("Moto G85", with.obj("device")!!.str("model"))
+        assertTrue(Protocol.helloResult(r, device, false, "fcm:abc123").contains("\"id\":\"h1\""))
+        // Without one (null / empty): absent entirely, never an empty field.
+        for (missing in listOf<String?>(null, "")) {
+            val v = Json.parse(Protocol.helloResult(r, device, true, missing)) as JsonValue.Obj
+            assertNull(v.str("fcm_token"))
+            assertFalse(Protocol.helloResult(r, device, true, missing).contains("fcm_token"))
+        }
+        // Default parameter (old callers) also omits it.
+        assertFalse(Protocol.helloResult(r, device, false).contains("fcm_token"))
+    }
+
+    @Test fun `pairResult includes fcm_token only when present`() {
+        val r = req("""{"type":"pair","id":"p1","code":"482916"}""")
+        val with = Json.parse(Protocol.pairResult(r, "tok123", "fcm:xyz")) as JsonValue.Obj
+        assertEquals("tok123", with.str("token"))
+        assertEquals("fcm:xyz", with.str("fcm_token"))
+        for (missing in listOf<String?>(null, "")) {
+            val v = Json.parse(Protocol.pairResult(r, "tok123", missing)) as JsonValue.Obj
+            assertEquals("tok123", v.str("token"))
+            assertNull(v.str("fcm_token"))
+            assertFalse(Protocol.pairResult(r, "tok123", missing).contains("fcm_token"))
+        }
+        assertFalse(Protocol.pairResult(r, "tok123").contains("fcm_token"))
+    }
+
     @Test fun `unknown types are known to be ignored`() {
         assertFalse(Protocol.KNOWN_TYPES.contains("shell"))
         assertFalse(Protocol.KNOWN_TYPES.contains("logcat"))
