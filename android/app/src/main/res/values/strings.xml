@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">MotoMirror 2</string>
+    <string name="app_name">MotoMirror 3</string>
     <string name="accessibility_service_description">MotoMirror uses this service to tap, swipe and type on your behalf when your Mac asks it to, and to read the on-screen UI so the Mac can find buttons. Nothing is sent anywhere except to your paired Mac over your local network.</string>
 </resources>

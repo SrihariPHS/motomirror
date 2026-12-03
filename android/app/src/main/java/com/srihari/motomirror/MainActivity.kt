@@ -81,7 +81,7 @@ class MainActivity : Activity() {
         // FCM wake (protocol §2.7): fetch + store the registration token so
         // hello/pair can report it to the Mac. Guarded no-op when Firebase
         // is unconfigured, and failure-tolerant — never blocks startup.
-        try { FcmManager.fetchAndStoreToken(this, PairingStore(this)) } catch (_: Exception) { }
+        try { FcmManager.fetchAndStoreToken(this, PairingStore(this)) } catch (_: Throwable) { }
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -109,7 +109,7 @@ class MainActivity : Activity() {
                         data = Uri.parse("package:$packageName")
                     }
                     startActivity(intent)
-                } catch (_: Exception) {
+                } catch (_: Throwable) {
                     startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
                 }
             }
@@ -208,7 +208,7 @@ class MainActivity : Activity() {
     }
 
     private fun updateViews() {
-        val store = try { PairingStore(this) } catch (_: Exception) { null }
+        val store = try { PairingStore(this) } catch (_: Throwable) { null }
         statusView.text = "MotoMirror companion — listening on port ${Protocol.PORT}\n" +
             "Device id: ${store?.deviceId() ?: "?"}\n" +
             "NSD: _motomirror._tcp (ver=1)"
@@ -222,7 +222,7 @@ class MainActivity : Activity() {
                 FcmManager.isConfigured(this) -> "… configured, waiting for token"
                 else -> "not configured — direct connect only (see README)"
             }
-        } catch (_: Exception) { "unknown" }
+        } catch (_: Throwable) { "unknown" }
         val checks = listOf(
             "Screen capture: " + checkMark(captureGranted()),
             "Accessibility service: " + checkMark(InputService.isEnabled(this)),

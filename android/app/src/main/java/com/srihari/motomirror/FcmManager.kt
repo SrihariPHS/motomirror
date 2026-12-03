@@ -28,7 +28,7 @@ object FcmManager {
     fun isConfigured(context: Context): Boolean {
         return try {
             FirebaseApp.getApps(context.applicationContext).isNotEmpty()
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             Log.w(TAG, "FirebaseApp check failed; treating FCM as unconfigured", e)
             false
         }
@@ -68,11 +68,11 @@ object FcmManager {
                         store.setFcmToken(token)
                         Log.i(TAG, "FCM token stored (rotated or first fetch)")
                     }
-                } catch (e: Exception) {
+                } catch (e: Throwable) {
                     Log.w(TAG, "storing FCM token failed", e)
                 }
             }
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             Log.w(TAG, "FCM token fetch failed", e)
         }
     }

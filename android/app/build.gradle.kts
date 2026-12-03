@@ -22,8 +22,8 @@ android {
         applicationId = "com.srihari.motomirror"
         minSdk = 30
         targetSdk = 34
-        versionCode = 2
-        versionName = "1.0.1"
+        versionCode = 3
+        versionName = "1.0.2"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         // Relay URL (protocol §2.8): read from android/relay.properties
