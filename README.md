@@ -217,6 +217,10 @@ Full setup details: [docs/SETUP-MOTO-G85.md](docs/SETUP-MOTO-G85.md#7-tailscale-
 - In-app setup guidance for developer options, USB debugging, and RSA prompts.
 - Logs for every adb and scrcpy command.
 - `motomirrorctl` command line tool.
+- Agent phone-use tools: numbered UI snapshots, tap by index, long press,
+  scroll, drag, wait-for-element, notifications, and a 34-tool MCP server.
+- Android companion app for remote control without Wireless debugging
+  (accessibility gestures, screenshots, and an outbound relay connection).
 - Demo mode with sample devices for UI review without a phone.
 
 ## Agent control
@@ -226,20 +230,61 @@ Agents can drive the phone from the CLI or MCP. The full reference is in
 
 ```bash
 motomirrorctl apps launch com.android.settings
-motomirrorctl ui find --text "Search settings" --json
+motomirrorctl ui snapshot                       # numbered elements, reading order
+motomirrorctl ui tap --index 3                   # act on one
 motomirrorctl ui tap --text "Search settings"
 motomirrorctl ui text "battery"
+motomirrorctl ui scroll down
+motomirrorctl ui wait --text "Battery" --timeout 10
+motomirrorctl ui notifications --limit 10
 motomirrorctl screenshot --out /tmp/phone.png
 motomirrorctl mcp
 ```
 
-`motomirrorctl mcp` is a stdio MCP server with 27 tools. The Mac app has an
-**Agent** panel for the same actions.
+`motomirrorctl mcp` is a stdio MCP server with 34 tools. The Mac app has an
+**Agent** panel for the same actions. The packaged skill lives at
+[docs/skills/phone-use/SKILL.md](docs/skills/phone-use/SKILL.md); install it for
+your agents with `make install-skill`.
 
 For cable-only agents, add `--usb` or set `MOTOMIRROR_TRANSPORT=usb`. This
 requires no wireless debugging and no pairing.
 
 ![Agent panel](docs/agent-panel.png)
+
+## Companion app (no Wireless debugging)
+
+`companion/` is a small Android app that gives an agent remote access to the
+phone without enabling Wireless debugging or plugging in a cable. It uses an
+accessibility service for observation, gestures, text entry, global actions and
+screenshots, and keeps an outbound connection to a relay on the Mac, so the
+phone needs no inbound port. A pairing token authenticates both ends.
+
+On the Mac:
+
+```bash
+motomirrorctl companion serve          # prints the address and a token
+motomirrorctl companion status
+motomirrorctl companion snapshot
+motomirrorctl companion tap --text Settings
+motomirrorctl companion screenshot --out /tmp/phone.png
+```
+
+Build the APK:
+
+```bash
+cd companion
+JAVA_HOME=/opt/homebrew/opt/openjdk@21 ANDROID_HOME=/opt/homebrew/share/android-commandlinetools \
+  gradle :app:assembleDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+Open the app, enter the relay address and token, enable the accessibility
+service, and press **Save and connect**. The relay can run as a launchd service
+so it comes back after a reboot. For access from outside the LAN, put the phone
+and the Mac on the same Tailscale tailnet (or add an FCM wake channel; see the
+research notes).
+
+Design notes and prior art: [docs/RESEARCH-ANDROID-COMPUTER-USE.md](docs/RESEARCH-ANDROID-COMPUTER-USE.md).
 
 ## Mirror presets
 
@@ -356,6 +401,8 @@ Sources/MotoMirror       SwiftUI app, windows, views, app state
 Sources/MotoMirrorCore   Models, binary locator, ADB service, scrcpy command
                          builder, process runner
 Sources/MotoMirrorCLI    motomirrorctl command line tool
+companion                Android companion app (Kotlin, Gradle)
+docs/skills/phone-use    Agent skill for driving the phone
 Resources                Info.plist and generated app icon
 scripts                  Setup, app packaging, installer, icon, verification
 ```

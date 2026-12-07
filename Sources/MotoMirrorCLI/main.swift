@@ -442,7 +442,7 @@ enum CLI {
       motomirrorctl tailscale peers [--json]
       motomirrorctl tailscale status [--json]
       motomirrorctl apps list|current|launch|stop|install|uninstall [--serial S] [--json]
-      motomirrorctl ui dump|find|tap|text|key|swipe [--serial S] [--json]
+      motomirrorctl ui dump|snapshot|find|tap|longpress|scroll|drag|wait|nav|text|key|swipe|notifications [--serial S] [--json]
       motomirrorctl open URL [--serial S]
       motomirrorctl files push|pull|ls [--serial S] [--json]
       motomirrorctl shell COMMAND [--serial S]
@@ -453,6 +453,7 @@ enum CLI {
       motomirrorctl agent tools [--json]
       motomirrorctl agent call TOOL --args JSON [--json]
       motomirrorctl mcp
+      motomirrorctl companion serve|status|pair|call|snapshot|tap|text|key|scroll|swipe|longpress|pinch|screenshot|notifications|apps|open|clipboard|current
       motomirrorctl version
       motomirrorctl help
 
@@ -515,6 +516,8 @@ enum CLI {
             return try await AgentCLI.waitFor(rest, toolbox: makeToolbox())
         case "agent":
             return try await AgentCLI.agents(rest, toolbox: makeToolbox())
+        case "companion":
+            return try await CompanionCLI.run(rest)
         case "mcp":
             return try await MCP.run(toolbox: makeToolbox())
         case "doctor":

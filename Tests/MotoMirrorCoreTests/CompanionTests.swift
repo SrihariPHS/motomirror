@@ -1,0 +1,77 @@
+import XCTest
+@testable import MotoMirrorCore
+
+final class CompanionTests: XCTestCase {
+    func testLineRoundTrip() throws {
+        let message: [String: Any] = [
+            "type": "command",
+            "id": "abc",
+            "cmd": "tap",
+            "args": ["x": 10, "y": 20]
+        ]
+        let line = try CompanionJSON.line(message)
+        XCTAssertEqual(line.last, 0x0A)
+        let decoded = try CompanionJSON.object(from: line.dropLast())
+        XCTAssertEqual(decoded["type"] as? String, "command")
+        XCTAssertEqual(decoded["cmd"] as? String, "tap")
+        let args = decoded["args"] as? [String: Any]
+        XCTAssertEqual(args?["x"] as? Int, 10)
+    }
+
+    func testMalformedLineThrows() {
+        XCTAssertThrowsError(try CompanionJSON.object(from: Data("not json".utf8)))
+        XCTAssertThrowsError(try CompanionJSON.object(from: Data("[1,2]".utf8)))
+    }
+
+    func testTokenIsHexAndComparable() {
+        let token = CompanionJSON.token()
+        XCTAssertEqual(token.count, 32)
+        XCTAssertTrue(token.allSatisfy { $0.isHexDigit })
+        XCTAssertNotEqual(token, CompanionJSON.token())
+        XCTAssertTrue(CompanionJSON.secureEquals(token, token))
+        XCTAssertFalse(CompanionJSON.secureEquals(token, "0\(token.dropFirst())"))
+    }
+
+    func testSecureEqualsHandlesDifferentLengths() {
+        XCTAssertFalse(CompanionJSON.secureEquals("abc", "abcd"))
+        XCTAssertFalse(CompanionJSON.secureEquals("", "x"))
+        XCTAssertTrue(CompanionJSON.secureEquals("", ""))
+    }
+
+    func testResponseParsing() {
+        let ok = CompanionResponse.from([
+            "ok": true,
+            "result": ["typed": 5]
+        ])
+        XCTAssertTrue(ok.ok)
+        XCTAssertTrue(ok.text.contains("typed"))
+        XCTAssertNil(ok.imageBase64)
+
+        let failure = CompanionResponse.from(["ok": false, "error": "No element"])
+        XCTAssertFalse(failure.ok)
+        XCTAssertEqual(failure.text, "No element")
+
+        let image = CompanionResponse.from([
+            "ok": true,
+            "result": ["base64": "iVBORw0KGgo=", "width": 1080, "height": 2400]
+        ])
+        XCTAssertEqual(image.imageBase64, "iVBORw0KGgo=")
+        XCTAssertEqual(image.text, "screenshot 1080x2400 png")
+    }
+
+    func testConfigCodable() throws {
+        let config = CompanionConfig(host: "192.168.4.63", port: 8765, token: "abc")
+        let data = try JSONEncoder().encode(config)
+        let decoded = try JSONDecoder().decode(CompanionConfig.self, from: data)
+        XCTAssertEqual(decoded, config)
+    }
+
+    func testCommandMessageCarriesParsedArgs() {
+        let command = CompanionCommand(cmd: "tap", argsJSON: #"{"x":1,"y":2}"#)
+        let message = command.message
+        XCTAssertEqual(message["type"] as? String, "command")
+        XCTAssertEqual(message["id"] as? String, command.id)
+        let args = message["args"] as? [String: Any]
+        XCTAssertEqual(args?["x"] as? Int, 1)
+    }
+}

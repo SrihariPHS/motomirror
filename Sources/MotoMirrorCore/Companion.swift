@@ -1,0 +1,526 @@
+import Foundation
+import Network
+
+// MARK: - Wire format
+
+/// The companion link is newline-delimited JSON over one TCP connection.
+/// Both the phone and local control clients dial the same relay port and
+/// identify themselves with a `hello` line that carries the shared token.
+public enum CompanionJSON {
+    public static func line(_ object: [String: Any]) throws -> Data {
+        let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        return data + Data([0x0A])
+    }
+
+    public static func object(from line: Data) throws -> [String: Any] {
+        guard let object = try JSONSerialization.jsonObject(with: line) as? [String: Any] else {
+            throw MotoMirrorError.parseFailure("Companion message was not a JSON object.")
+        }
+        return object
+    }
+
+    public static func token(bytes: Int = 16) -> String {
+        var generator = SystemRandomNumberGenerator()
+        return (0..<bytes).map { _ in
+            String(format: "%02x", UInt8.random(in: 0...255, using: &generator))
+        }.joined()
+    }
+
+    /// Length-independent comparison for the shared token.
+    public static func secureEquals(_ lhs: String, _ rhs: String) -> Bool {
+        let left = Array(lhs.utf8)
+        let right = Array(rhs.utf8)
+        var difference = UInt8(left.count ^ right.count)
+        for index in 0..<max(left.count, right.count) {
+            let a = index < left.count ? left[index] : 0
+            let b = index < right.count ? right[index] : 0
+            difference |= a ^ b
+        }
+        return difference == 0
+    }
+}
+
+public struct CompanionCommand: Sendable {
+    public let id: String
+    public let cmd: String
+    public let argsJSON: String
+
+    public init(cmd: String, argsJSON: String = "{}") {
+        self.id = UUID().uuidString.lowercased()
+        self.cmd = cmd
+        self.argsJSON = argsJSON
+    }
+
+    public var message: [String: Any] {
+        let args = (try? JSONSerialization.jsonObject(with: Data(argsJSON.utf8))) as? [String: Any] ?? [:]
+        return ["type": "command", "id": id, "cmd": cmd, "args": args]
+    }
+}
+
+public struct CompanionResponse: Sendable {
+    public let ok: Bool
+    public let text: String
+    public let imageBase64: String?
+    public let raw: [String: Any]
+
+    public init(ok: Bool, text: String, imageBase64: String? = nil, raw: [String: Any] = [:]) {
+        self.ok = ok
+        self.text = text
+        self.imageBase64 = imageBase64
+        self.raw = raw
+    }
+
+    public static func from(_ object: [String: Any]) -> CompanionResponse {
+        let ok = object["ok"] as? Bool ?? false
+        if let error = object["error"] as? String {
+            return CompanionResponse(ok: false, text: error, raw: object)
+        }
+        let result = object["result"] as? [String: Any] ?? [:]
+        let image = result["base64"] as? String
+        var text: String
+        if result.isEmpty {
+            text = ok ? "ok" : "failed"
+        } else if let data = try? JSONSerialization.data(
+            withJSONObject: result, options: [.prettyPrinted, .sortedKeys]
+        ) {
+            text = String(decoding: data, as: UTF8.self)
+        } else {
+            text = "\(result)"
+        }
+        if image != nil, let width = result["width"], let height = result["height"] {
+            text = "screenshot \(width)x\(height) png"
+        }
+        return CompanionResponse(ok: ok, text: text, imageBase64: image, raw: object)
+    }
+}
+
+// MARK: - Config
+
+public struct CompanionConfig: Codable, Equatable, Sendable {
+    public var host: String
+    public var port: Int
+    public var token: String
+
+    public init(host: String, port: Int = 8765, token: String) {
+        self.host = host
+        self.port = port
+        self.token = token
+    }
+
+    public static var fileURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config/motomirror/companion.json")
+    }
+
+    public static func load() -> CompanionConfig? {
+        guard let data = try? Data(contentsOf: fileURL) else { return nil }
+        return try? JSONDecoder().decode(CompanionConfig.self, from: data)
+    }
+
+    public func save() throws {
+        let url = CompanionConfig.fileURL
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(self).write(to: url, options: .atomic)
+    }
+}
+
+// MARK: - Relay
+
+/// Accepts the phone's outbound connection and local control clients,
+/// then routes commands and results between them.
+public final class CompanionRelay {
+    public typealias Log = @Sendable (String) -> Void
+
+    private final class Peer {
+        let connection: NWConnection
+        var buffer = Data()
+        var role: String?
+        var device: [String: Any]?
+
+        init(connection: NWConnection) {
+            self.connection = connection
+        }
+    }
+
+    private let port: UInt16
+    private let token: String
+    private let log: Log
+    private let queue = DispatchQueue(label: "motomirror.companion.relay")
+    private var listener: NWListener?
+    private var peers: [ObjectIdentifier: Peer] = [:]
+    private var phone: Peer?
+    private var controls: [ObjectIdentifier: Peer] = [:]
+    private var pending: [String: Peer] = [:]
+
+    public init(port: UInt16, token: String, log: @escaping Log = { _ in }) {
+        self.port = port
+        self.token = token
+        self.log = log
+    }
+
+    public var phoneConnected: Bool {
+        queue.sync { phone != nil }
+    }
+
+    public func start() throws {
+        let parameters = NWParameters.tcp
+        parameters.allowLocalEndpointReuse = true
+        let listener = try NWListener(
+            using: parameters, on: NWEndpoint.Port(rawValue: port) ?? .any
+        )
+        listener.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .ready:
+                self.log("Relay listening on port \(self.port)")
+            case .failed(let error):
+                self.log("Relay failed: \(error.localizedDescription)")
+            default:
+                break
+            }
+        }
+        listener.newConnectionHandler = { [weak self] connection in
+            self?.accept(connection)
+        }
+        listener.start(queue: queue)
+        self.listener = listener
+    }
+
+    public func stop() {
+        queue.sync {
+            listener?.cancel()
+            listener = nil
+            phone?.connection.cancel()
+            phone = nil
+            controls.values.forEach { $0.connection.cancel() }
+            controls.removeAll()
+            pending.removeAll()
+        }
+    }
+
+    private func accept(_ connection: NWConnection) {
+        let peer = Peer(connection: connection)
+        peers[ObjectIdentifier(peer)] = peer
+        connection.stateUpdateHandler = { [weak self, weak peer] state in
+            guard let self, let peer else { return }
+            if case .failed = state { self.close(peer) }
+            if case .cancelled = state { self.close(peer) }
+        }
+        connection.start(queue: queue)
+        receive(on: peer)
+    }
+
+    private func receive(on peer: Peer) {
+        peer.connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) {
+            [weak self, weak peer] data, _, isComplete, error in
+            guard let self, let peer else { return }
+            if let data, !data.isEmpty {
+                peer.buffer.append(data)
+                if peer.buffer.count > 16 * 1024 * 1024 {
+                    self.close(peer)
+                    return
+                }
+                self.drain(peer)
+            }
+            if isComplete || error != nil {
+                self.close(peer)
+            } else {
+                self.receive(on: peer)
+            }
+        }
+    }
+
+    private func drain(_ peer: Peer) {
+        while let newline = peer.buffer.firstIndex(of: 0x0A) {
+            let line = peer.buffer[peer.buffer.startIndex..<newline]
+            peer.buffer.removeSubrange(peer.buffer.startIndex...newline)
+            guard !line.isEmpty else { continue }
+            do {
+                let message = try CompanionJSON.object(from: Data(line))
+                handle(message, from: peer)
+            } catch {
+                send(["type": "error", "error": "Malformed message"], to: peer)
+            }
+        }
+    }
+
+    private func handle(_ message: [String: Any], from peer: Peer) {
+        let type = message["type"] as? String ?? ""
+        if peer.role == nil {
+            guard type == "hello" else {
+                send(["type": "error", "error": "Say hello first"], to: peer)
+                close(peer)
+                return
+            }
+            let supplied = message["token"] as? String ?? ""
+            guard CompanionJSON.secureEquals(supplied, token) else {
+                log("Rejected a connection with a bad token")
+                send(["type": "error", "error": "Bad token"], to: peer)
+                close(peer)
+                return
+            }
+            let role = message["role"] as? String ?? "phone"
+            peer.role = role
+            if role == "phone" {
+                phone?.connection.cancel()
+                phone = peer
+                peer.device = message["device"] as? [String: Any]
+                let model = (peer.device?["model"] as? String) ?? "Android"
+                log("Phone connected: \(model)")
+            } else {
+                controls[ObjectIdentifier(peer)] = peer
+                log("Control client connected")
+            }
+            send(["type": "welcome", "role": role], to: peer)
+            return
+        }
+
+        switch peer.role {
+        case "phone":
+            switch type {
+            case "result":
+                let id = message["id"] as? String ?? ""
+                if let control = pending.removeValue(forKey: id) {
+                    send(message, to: control)
+                }
+            case "ping":
+                send(["type": "pong"], to: peer)
+            default:
+                break
+            }
+        case "control":
+            switch type {
+            case "command":
+                guard let phone else {
+                    var failure: [String: Any] = [
+                        "type": "result", "ok": false,
+                        "error": "No phone is connected to the relay."
+                    ]
+                    if let id = message["id"] { failure["id"] = id }
+                    send(failure, to: peer)
+                    return
+                }
+                if let id = message["id"] as? String {
+                    pending[id] = peer
+                }
+                send(message, to: phone)
+            case "status":
+                var reply: [String: Any] = [
+                    "type": "statusResult",
+                    "phoneConnected": phone != nil
+                ]
+                if let device = phone?.device { reply["device"] = device }
+                send(reply, to: peer)
+            case "ping":
+                send(["type": "pong"], to: peer)
+            default:
+                break
+            }
+        default:
+            break
+        }
+    }
+
+    private func send(_ object: [String: Any], to peer: Peer) {
+        guard let data = try? CompanionJSON.line(object) else { return }
+        peer.connection.send(content: data, completion: .contentProcessed { _ in })
+    }
+
+    private func close(_ peer: Peer) {
+        if phone === peer {
+            phone = nil
+            log("Phone disconnected")
+            for (id, control) in pending {
+                send(
+                    ["type": "result", "id": id, "ok": false, "error": "Phone disconnected."],
+                    to: control
+                )
+            }
+            pending.removeAll()
+        }
+        controls.removeValue(forKey: ObjectIdentifier(peer))
+        peers.removeValue(forKey: ObjectIdentifier(peer))
+        peer.connection.cancel()
+    }
+}
+
+// MARK: - Control client
+
+/// A one-shot client for the relay's local control socket.
+public final class CompanionControlClient {
+    private final class ResumeFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var done = false
+
+        func take() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if done { return false }
+            done = true
+            return true
+        }
+    }
+
+    private final class LineConnection: @unchecked Sendable {
+        let connection: NWConnection
+        let queue = DispatchQueue(label: "motomirror.companion.control")
+        var buffer = Data()
+        var lines: [String] = []
+        var waiter: CheckedContinuation<String?, Never>?
+        var closed = false
+
+        init(host: String, port: UInt16) {
+            connection = NWConnection(
+                host: NWEndpoint.Host(host),
+                port: NWEndpoint.Port(rawValue: port) ?? .any,
+                using: .tcp
+            )
+        }
+
+        func connect(timeout: TimeInterval = 5) async throws {
+            let resumed = ResumeFlag()
+            try await withCheckedThrowingContinuation { continuation in
+                connection.stateUpdateHandler = { state in
+                    switch state {
+                    case .ready:
+                        if resumed.take() { continuation.resume() }
+                    case .failed(let error):
+                        if resumed.take() { continuation.resume(throwing: error) }
+                    case .cancelled:
+                        if resumed.take() {
+                            continuation.resume(
+                                throwing: MotoMirrorError.invalidInput("Connection cancelled.")
+                            )
+                        }
+                    default:
+                        break
+                    }
+                }
+                connection.start(queue: queue)
+                queue.asyncAfter(deadline: .now() + timeout) {
+                    if resumed.take() {
+                        continuation.resume(
+                            throwing: MotoMirrorError.timeout(executable: "relay connect")
+                        )
+                    }
+                }
+            }
+            receive()
+        }
+
+        private func receive() {
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) {
+                [weak self] data, _, isComplete, error in
+                guard let self else { return }
+                if let data, !data.isEmpty {
+                    self.buffer.append(data)
+                    self.drain()
+                }
+                if isComplete || error != nil {
+                    self.finishLines()
+                } else {
+                    self.receive()
+                }
+            }
+        }
+
+        private func drain() {
+            while let newline = buffer.firstIndex(of: 0x0A) {
+                let line = String(decoding: buffer[buffer.startIndex..<newline], as: UTF8.self)
+                buffer.removeSubrange(buffer.startIndex...newline)
+                if let waiter {
+                    self.waiter = nil
+                    waiter.resume(returning: line)
+                } else {
+                    lines.append(line)
+                }
+            }
+        }
+
+        private func finishLines() {
+            closed = true
+            if let waiter {
+                self.waiter = nil
+                waiter.resume(returning: nil)
+            }
+        }
+
+        func send(_ object: [String: Any]) throws {
+            let data = try CompanionJSON.line(object)
+            connection.send(content: data, completion: .contentProcessed { _ in })
+        }
+
+        func nextLine(timeout: TimeInterval = 15) async -> String? {
+            if !lines.isEmpty { return lines.removeFirst() }
+            if closed { return nil }
+            return await withCheckedContinuation { continuation in
+                waiter = continuation
+                queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
+                    guard let self, let waiter = self.waiter else { return }
+                    self.waiter = nil
+                    waiter.resume(returning: nil)
+                }
+            }
+        }
+
+        func close() {
+            connection.cancel()
+        }
+    }
+
+    public init() {}
+
+    public static func status(config: CompanionConfig) async throws -> [String: Any] {
+        let connection = LineConnection(host: config.host, port: UInt16(config.port))
+        try await connection.connect()
+        defer { connection.close() }
+        try connection.send(["type": "hello", "role": "control", "token": config.token])
+        guard let welcome = await connection.nextLine(),
+              let object = try? CompanionJSON.object(from: Data(welcome.utf8)),
+              object["type"] as? String == "welcome"
+        else {
+            throw MotoMirrorError.invalidInput("The relay rejected this control connection.")
+        }
+        try connection.send(["type": "status"])
+        guard let line = await connection.nextLine(),
+              let reply = try? CompanionJSON.object(from: Data(line.utf8))
+        else {
+            throw MotoMirrorError.timeout(executable: "relay status")
+        }
+        return reply
+    }
+
+    public static func send(
+        _ command: CompanionCommand,
+        config: CompanionConfig,
+        timeout: TimeInterval = 30
+    ) async throws -> CompanionResponse {
+        let connection = LineConnection(host: config.host, port: UInt16(config.port))
+        try await connection.connect()
+        defer { connection.close() }
+        try connection.send(["type": "hello", "role": "control", "token": config.token])
+        guard let welcome = await connection.nextLine(),
+              let object = try? CompanionJSON.object(from: Data(welcome.utf8)),
+              object["type"] as? String == "welcome"
+        else {
+            throw MotoMirrorError.invalidInput("The relay rejected this control connection.")
+        }
+        try connection.send(command.message)
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            guard let line = await connection.nextLine(timeout: max(1, deadline.timeIntervalSinceNow)),
+                  let reply = try? CompanionJSON.object(from: Data(line.utf8))
+            else {
+                break
+            }
+            if reply["id"] as? String == command.id {
+                return CompanionResponse.from(reply)
+            }
+        }
+        throw MotoMirrorError.timeout(executable: "companion \(command.cmd)")
+    }
+}

@@ -232,6 +232,129 @@ public actor DeviceActions {
         try output.requireSuccess("adb")
     }
 
+    // MARK: - Phone use
+
+    public func screenSize(serial: String) async throws -> PhoneScreen {
+        let serial = try validatedSerial(serial)
+        let output = try await run(
+            ["-s", serial, "shell", "wm", "size"], timeout: 20
+        )
+        try output.requireSuccess("adb")
+        guard let screen = PhoneScreenParser.parse(output.stdout) else {
+            throw MotoMirrorError.parseFailure("Could not read the screen size from wm size.")
+        }
+        return screen
+    }
+
+    /// One uiautomator dump plus one wm size call, distilled into a short list.
+    public func snapshot(serial: String, maximumItems: Int = 200) async throws -> PhoneSnapshot {
+        let hierarchy = try await hierarchy(serial: serial)
+        let screen = try? await screenSize(serial: serial)
+        return PhoneSnapshotBuilder.build(
+            hierarchy: hierarchy, screen: screen, maximumItems: maximumItems
+        )
+    }
+
+    /// Taps the element with this snapshot index. Re-captures the snapshot first,
+    /// so an index is only valid for the UI state it was read from.
+    @discardableResult
+    public func tap(serial: String, index: Int) async throws -> PhoneSnapshotItem {
+        let snapshot = try await snapshot(serial: serial)
+        guard let item = snapshot.items.first(where: { $0.index == index }) else {
+            throw MotoMirrorError.invalidInput(
+                "No element #\(index); the last snapshot had \(snapshot.items.count) items."
+            )
+        }
+        try await tap(serial: serial, x: item.centerX, y: item.centerY)
+        return item
+    }
+
+    public func longPress(
+        serial: String, x: Int, y: Int, durationMS: Int = 800
+    ) async throws {
+        let serial = try validatedSerial(serial)
+        guard (0...20_000).contains(x), (0...20_000).contains(y),
+              (200...10_000).contains(durationMS)
+        else {
+            throw MotoMirrorError.invalidInput("Long-press coordinates or duration are out of range.")
+        }
+        // A swipe that starts and ends on the same point is a press-and-hold.
+        let output = try await run(
+            ["-s", serial, "shell", "input", "swipe",
+             "\(x)", "\(y)", "\(x)", "\(y)", "\(durationMS)"],
+            timeout: 20
+        )
+        try output.requireSuccess("adb")
+    }
+
+    public func drag(
+        serial: String, x1: Int, y1: Int, x2: Int, y2: Int, durationMS: Int = 600
+    ) async throws {
+        try await swipe(
+            serial: serial, x1: x1, y1: y1, x2: x2, y2: y2,
+            durationMS: max(300, min(durationMS, 10_000))
+        )
+    }
+
+    @discardableResult
+    public func scroll(
+        serial: String, direction: ScrollDirection, amount: Double = 0.6
+    ) async throws -> String {
+        let screen = try await screenSize(serial: serial)
+        let path = direction.path(on: screen, amount: amount)
+        try await swipe(
+            serial: serial,
+            x1: path.start.0, y1: path.start.1,
+            x2: path.end.0, y2: path.end.1,
+            durationMS: 400
+        )
+        return "scrolled \(direction.rawValue) from \(path.start.0),\(path.start.1) to \(path.end.0),\(path.end.1)"
+    }
+
+    public func notifications(
+        serial: String, limit: Int = 50
+    ) async throws -> [PhoneNotification] {
+        let serial = try validatedSerial(serial)
+        let output = try await run(
+            ["-s", serial, "shell", "dumpsys", "notification", "--noredact"],
+            timeout: 45
+        )
+        try output.requireSuccess("adb")
+        return NotificationParser.parse(output.stdout, limit: limit)
+    }
+
+    public func waitForElement(
+        serial: String,
+        text: String? = nil,
+        id: String? = nil,
+        desc: String? = nil,
+        timeout: TimeInterval = 15
+    ) async throws -> UIElement {
+        let serial = try validatedSerial(serial)
+        guard [text, id, desc].contains(where: { $0?.isEmpty == false }) else {
+            throw MotoMirrorError.invalidInput("Give text, id, or desc to wait for.")
+        }
+        let deadline = Date().addingTimeInterval(max(1, timeout))
+        while Date() < deadline {
+            if let hierarchy = try? await hierarchy(serial: serial),
+               let element = hierarchy.elements.first(where: { $0.matches(text: text, id: id, desc: desc) }) {
+                return element
+            }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+        throw MotoMirrorError.timeout(executable: "wait-for element")
+    }
+
+    public func nav(serial: String, action: String) async throws {
+        switch action {
+        case "back": try await key(serial: serial, key: "KEYCODE_BACK")
+        case "home": try await key(serial: serial, key: "KEYCODE_HOME")
+        case "recents": try await key(serial: serial, key: "KEYCODE_APP_SWITCH")
+        default:
+            throw MotoMirrorError.invalidInput("Navigation must be back, home, or recents.")
+        }
+    }
+
     // MARK: - Files and shell
 
     public func push(serial: String, local: String, remote: String) async throws -> String {

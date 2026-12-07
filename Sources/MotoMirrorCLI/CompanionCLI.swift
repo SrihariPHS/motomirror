@@ -1,0 +1,307 @@
+import Foundation
+import MotoMirrorCore
+
+// MARK: - Companion app control
+
+enum CompanionCLI {
+    static func run(_ arguments: [String]) async throws -> Int32 {
+        guard let subcommand = arguments.first else {
+            throw CLIError.usage(usage)
+        }
+        let rest = Array(arguments.dropFirst())
+        switch subcommand {
+        case "serve": return try await serve(rest)
+        case "status": return try await status(rest)
+        case "call": return try await call(rest)
+        case "pair": return try await pair(rest)
+        case "snapshot", "tap", "text", "key", "scroll", "swipe", "longpress",
+             "pinch", "screenshot", "notifications", "apps", "open", "clipboard",
+             "current", "wait":
+            return try await shortcut(subcommand, rest)
+        default:
+            throw CLIError.usage(usage)
+        }
+    }
+
+    static let usage = """
+    motomirrorctl companion serve [--port 8765] [--token TOKEN] [--host HOST]
+    motomirrorctl companion status [--host H] [--port P] [--token T]
+    motomirrorctl companion pair --host H [--port P] [--token T]
+    motomirrorctl companion call CMD [--args JSON]
+    motomirrorctl companion snapshot|tap|text|key|scroll|swipe|longpress|pinch
+    motomirrorctl companion screenshot --out PATH
+    motomirrorctl companion notifications|apps|open|clipboard|current
+    """
+
+    // MARK: serve
+
+    private static func serve(_ arguments: [String]) async throws -> Int32 {
+        let options = try CommandOptions(
+            arguments, valueOptions: ["port", "token", "host"], flagOptions: ["json"]
+        )
+        let port = try options.integer("port", default: 8765)
+        guard (1...65535).contains(port) else {
+            throw CLIError.usage("--port must be 1..65535.")
+        }
+        let token = options.string("token") ?? CompanionJSON.token()
+        let relay = CompanionRelay(
+            port: UInt16(port), token: token,
+            log: { message in writeStandardError(message) }
+        )
+        try relay.start()
+
+        let addresses = localAddresses()
+        let chosenHost = options.string("host") ?? addresses.first ?? "127.0.0.1"
+        let config = CompanionConfig(host: chosenHost, port: port, token: token)
+        try config.save()
+
+        if options.flags.contains("json") {
+            let payload: [String: Any] = [
+                "host": chosenHost,
+                "port": port,
+                "token": token,
+                "addresses": addresses,
+                "config": CompanionConfig.fileURL.path
+            ]
+            let data = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys])
+            writeStandardOutput(String(decoding: data, as: UTF8.self))
+        } else {
+            writeStandardOutput("Relay listening on port \(port)")
+            writeStandardOutput("Addresses: \(addresses.joined(separator: ", "))")
+            writeStandardOutput("Pairing token: \(token)")
+            writeStandardOutput("Saved to \(CompanionConfig.fileURL.path)")
+            writeStandardOutput("Enter one address and the token in the companion app, then keep this running.")
+        }
+        while true {
+            try await Task.sleep(nanoseconds: 3_600 * 1_000_000_000)
+        }
+    }
+
+    // MARK: control
+
+    private static func status(_ arguments: [String]) async throws -> Int32 {
+        let options = try CommandOptions(arguments, valueOptions: ["host", "port", "token"], flagOptions: ["json"])
+        let config = try resolveConfig(options)
+        let reply = try await CompanionControlClient.status(config: config)
+        if options.flags.contains("json") {
+            let data = try JSONSerialization.data(withJSONObject: reply, options: [.prettyPrinted, .sortedKeys])
+            writeStandardOutput(String(decoding: data, as: UTF8.self))
+        } else if reply["phoneConnected"] as? Bool == true {
+            let device = reply["device"] as? [String: Any] ?? [:]
+            let model = device["model"] as? String ?? "phone"
+            writeStandardOutput("phone connected: \(model)")
+        } else {
+            writeStandardOutput("relay reachable, no phone connected")
+        }
+        return 0
+    }
+
+    private static func pair(_ arguments: [String]) async throws -> Int32 {
+        let options = try CommandOptions(arguments, valueOptions: ["host", "port", "token"], flagOptions: ["json"])
+        let config = try resolveConfig(options, forControl: false)
+        try config.save()
+        writeStandardOutput("saved \(config.host):\(config.port) to \(CompanionConfig.fileURL.path)")
+        return 0
+    }
+
+    private static func call(_ arguments: [String]) async throws -> Int32 {
+        let options = try CommandOptions(
+            arguments, valueOptions: ["args", "host", "port", "token", "timeout"], flagOptions: ["json"]
+        )
+        guard let command = options.positionals.first else {
+            throw CLIError.usage("Use companion call CMD [--args JSON].")
+        }
+        let config = try resolveConfig(options)
+        let response = try await CompanionControlClient.send(
+            CompanionCommand(cmd: command, argsJSON: options.string("args") ?? "{}"),
+            config: config,
+            timeout: try options.double("timeout", default: 30)
+        )
+        if options.flags.contains("json") {
+            let data = try JSONSerialization.data(withJSONObject: response.raw, options: [.prettyPrinted, .sortedKeys])
+            writeStandardOutput(String(decoding: data, as: UTF8.self))
+        } else {
+            writeStandardOutput(response.text)
+        }
+        return response.ok ? 0 : 1
+    }
+
+    // MARK: shortcuts
+
+    private static func shortcut(_ name: String, _ arguments: [String]) async throws -> Int32 {
+        let options = try CommandOptions(
+            arguments,
+            valueOptions: [
+                "host", "port", "token", "args", "timeout", "out", "max",
+                "x", "y", "index", "text", "id", "desc", "duration", "scale",
+                "package", "action"
+            ],
+            flagOptions: ["json"]
+        )
+        var command = "snapshot"
+        var args: [String: Any] = [:]
+        switch name {
+        case "snapshot":
+            command = "snapshot"
+            if let max = try options.optionalInteger("max") { args["maxNodes"] = max }
+        case "tap":
+            command = "tap"
+            args = try selectorArgs(options, includeDuration: false)
+        case "longpress":
+            command = "longPress"
+            args = try selectorArgs(options, includeDuration: true)
+        case "text":
+            command = "type"
+            args["text"] = options.positionals.joined(separator: " ")
+        case "key":
+            command = "key"
+            guard let action = options.positionals.first else {
+                throw CLIError.usage("Use companion key back|home|recents|notifications|quickSettings|lock|screenshot.")
+            }
+            args["action"] = action
+        case "scroll":
+            command = "scroll"
+            args["direction"] = options.positionals.first ?? "down"
+        case "swipe":
+            command = "swipe"
+            guard options.positionals.count >= 4 else {
+                throw CLIError.usage("Use companion swipe X1 Y1 X2 Y2 [--duration MS].")
+            }
+            args["x1"] = Int(options.positionals[0]) ?? 0
+            args["y1"] = Int(options.positionals[1]) ?? 0
+            args["x2"] = Int(options.positionals[2]) ?? 0
+            args["y2"] = Int(options.positionals[3]) ?? 0
+            args["duration"] = try options.integer("duration", default: 300)
+        case "pinch":
+            command = "pinch"
+            args["scale"] = try options.double("scale", default: Double(options.positionals.first ?? "") ?? 2.0)
+        case "wait":
+            command = "wait"
+            args = try selectorArgs(options, includeDuration: false)
+            args["timeout"] = try options.integer("timeout", default: 15)
+        case "screenshot":
+            command = "screenshot"
+        case "notifications":
+            command = "notifications"
+        case "apps":
+            command = "apps"
+            args["action"] = options.positionals.first ?? "current"
+            if options.positionals.count > 1 { args["package"] = options.positionals[1] }
+        case "open":
+            command = "openUrl"
+            guard let url = options.positionals.first else { throw CLIError.usage("Use companion open URL.") }
+            args["url"] = url
+        case "clipboard":
+            command = "clipboard"
+            args["action"] = options.positionals.first ?? "get"
+            if options.positionals.count > 1 {
+                args["text"] = options.positionals.dropFirst().joined(separator: " ")
+            }
+        case "current":
+            command = "current"
+        default:
+            break
+        }
+
+        let config = try resolveConfig(options)
+        let argsJSON: String
+        if options.string("args") != nil {
+            argsJSON = options.string("args")!
+        } else {
+            let data = try JSONSerialization.data(withJSONObject: args, options: [.sortedKeys])
+            argsJSON = String(decoding: data, as: UTF8.self)
+        }
+        let response = try await CompanionControlClient.send(
+            CompanionCommand(cmd: command, argsJSON: argsJSON),
+            config: config,
+            timeout: try options.double("timeout", default: 30)
+        )
+        if name == "screenshot" {
+            guard let base64 = response.imageBase64, let png = Data(base64Encoded: base64) else {
+                throw CLIError.failure(response.text)
+            }
+            let path = expandedPath(options.string("out") ?? "/tmp/motomirror-companion.png")
+            try ensureParentDirectory(for: path)
+            try png.write(to: URL(fileURLWithPath: path), options: .atomic)
+            writeStandardOutput("Screenshot: \(path) (\(png.count) bytes)")
+            return 0
+        }
+        if options.flags.contains("json") {
+            let data = try JSONSerialization.data(withJSONObject: response.raw, options: [.prettyPrinted, .sortedKeys])
+            writeStandardOutput(String(decoding: data, as: UTF8.self))
+        } else {
+            writeStandardOutput(response.text)
+        }
+        return response.ok ? 0 : 1
+    }
+
+    private static func selectorArgs(
+        _ options: CommandOptions, includeDuration: Bool
+    ) throws -> [String: Any] {
+        var args: [String: Any] = [:]
+        if let x = try options.optionalInteger("x") { args["x"] = x }
+        if let y = try options.optionalInteger("y") { args["y"] = y }
+        if let index = try options.optionalInteger("index") { args["index"] = index }
+        if let text = options.string("text") { args["text"] = text }
+        if let id = options.string("id") { args["id"] = id }
+        if let desc = options.string("desc") { args["desc"] = desc }
+        if includeDuration { args["duration"] = try options.integer("duration", default: 800) }
+        guard !args.isEmpty else {
+            throw CLIError.usage("Give --index, --x/--y, or --text/--id/--desc.")
+        }
+        return args
+    }
+
+    // MARK: config
+
+    private static func resolveConfig(
+        _ options: CommandOptions, forControl: Bool = true
+    ) throws -> CompanionConfig {
+        let saved = CompanionConfig.load()
+        // Control clients run on the relay machine, so localhost is the right
+        // default; the saved host is the address the phone should dial.
+        let defaultHost = forControl ? "127.0.0.1" : (saved?.host ?? "127.0.0.1")
+        let host = options.string("host") ?? defaultHost
+        let port = try options.optionalInteger("port") ?? saved?.port ?? 8765
+        guard let token = options.string("token") ?? saved?.token else {
+            throw CLIError.usage("No pairing token. Run companion serve first, or pass --token.")
+        }
+        return CompanionConfig(host: host, port: port, token: token)
+    }
+
+    /// Every address the relay could be reached on, best first.
+    private static func localAddresses() -> [String] {
+        var addresses: [String] = []
+        var pointer: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&pointer) == 0, let first = pointer else { return [] }
+        defer { freeifaddrs(pointer) }
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let interface = cursor {
+            defer { cursor = interface.pointee.ifa_next }
+            let flags = Int32(interface.pointee.ifa_flags)
+            guard flags & IFF_UP != 0, flags & IFF_LOOPBACK == 0 else { continue }
+            guard let address = interface.pointee.ifa_addr,
+                  address.pointee.sa_family == UInt8(AF_INET)
+            else { continue }
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            if getnameinfo(
+                address, socklen_t(address.pointee.sa_len),
+                &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST
+            ) == 0 {
+                let text = String(decoding: host.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+                if !text.isEmpty && !addresses.contains(text) {
+                    addresses.append(text)
+                }
+            }
+        }
+        // Prefer the LAN, then Tailscale, then everything else.
+        return addresses.sorted { lhs, rhs in
+            func rank(_ value: String) -> Int {
+                if value.hasPrefix("100.") { return 1 }
+                if value.hasPrefix("192.168.") || value.hasPrefix("10.") { return 0 }
+                return 2
+            }
+            return rank(lhs) < rank(rhs)
+        }
+    }
+}

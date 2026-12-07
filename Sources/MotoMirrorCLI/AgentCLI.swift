@@ -113,7 +113,9 @@ enum AgentCLI {
 
     static func ui(_ arguments: [String], toolbox: AgentToolbox) async throws -> Int32 {
         guard let subcommand = arguments.first else {
-            throw CLIError.usage("Use ui dump, find, tap, text, key, or swipe.")
+            throw CLIError.usage(
+                "Use ui dump, snapshot, find, tap, longpress, scroll, drag, wait, nav, text, key, swipe, or notifications."
+            )
         }
         let rest = Array(arguments.dropFirst())
         switch subcommand {
@@ -139,9 +141,37 @@ enum AgentCLI {
             if options.flags.contains("json") { writeStandardOutput(try encode(matches)) }
             else { for element in matches { writeStandardOutput("\(element.label)\t\(element.bounds.x),\(element.bounds.y)") } }
             return matches.isEmpty ? 1 : 0
-        case "tap":
-            let options = try CommandOptions(rest, valueOptions: ["serial", "text", "id", "desc", "x", "y"], flagOptions: ["usb"])
+        case "snapshot":
+            let options = try CommandOptions(
+                rest, valueOptions: ["serial", "max", "screenshot"], flagOptions: ["json", "usb"]
+            )
             let serial = try await DeviceResolver.resolve(toolbox: toolbox, options: options)
+            let snapshot = try await toolbox.actions.snapshot(
+                serial: serial, maximumItems: try options.integer("max", default: 200)
+            )
+            var screenshotPath: String?
+            if let requested = options.string("screenshot") {
+                let path = expandedPath(requested)
+                try ensureParentDirectory(for: path)
+                let data = try await toolbox.client.screenshot(serial: serial)
+                try data.write(to: URL(fileURLWithPath: path), options: .atomic)
+                screenshotPath = path
+            }
+            if options.flags.contains("json") {
+                writeStandardOutput(try encode(SnapshotJSON(snapshot: snapshot, screenshot: screenshotPath)))
+            } else {
+                writeStandardOutput(snapshot.render())
+                if let screenshotPath { writeStandardOutput("screenshot \(screenshotPath)") }
+            }
+            return 0
+        case "tap":
+            let options = try CommandOptions(rest, valueOptions: ["serial", "text", "id", "desc", "x", "y", "index"], flagOptions: ["usb"])
+            let serial = try await DeviceResolver.resolve(toolbox: toolbox, options: options)
+            if let index = try options.optionalInteger("index") {
+                let item = try await toolbox.actions.tap(serial: serial, index: index)
+                writeStandardOutput("tapped #\(item.index) \(item.label) at \(item.centerX),\(item.centerY)")
+                return 0
+            }
             if let x = try options.optionalInteger("x"), let y = try options.optionalInteger("y") {
                 try await toolbox.actions.tap(serial: serial, x: x, y: y)
                 writeStandardOutput("tapped \(x),\(y)")
@@ -182,6 +212,86 @@ enum AgentCLI {
                 durationMS: try options.integer("duration", default: 300)
             )
             writeStandardOutput("swiped")
+            return 0
+        case "longpress":
+            let options = try CommandOptions(
+                rest, valueOptions: ["serial", "text", "id", "desc", "x", "y", "duration"],
+                flagOptions: ["usb"]
+            )
+            let serial = try await DeviceResolver.resolve(toolbox: toolbox, options: options)
+            let duration = try options.integer("duration", default: 800)
+            if let x = try options.optionalInteger("x"), let y = try options.optionalInteger("y") {
+                try await toolbox.actions.longPress(serial: serial, x: x, y: y, durationMS: duration)
+                writeStandardOutput("long-pressed \(x),\(y)")
+                return 0
+            }
+            let hierarchy = try await toolbox.actions.hierarchy(serial: serial)
+            guard let element = filter(hierarchy, options: options).first else {
+                throw CLIError.failure("No UI element matched.")
+            }
+            try await toolbox.actions.longPress(
+                serial: serial, x: element.bounds.centerX, y: element.bounds.centerY,
+                durationMS: duration
+            )
+            writeStandardOutput("long-pressed \(element.label)")
+            return 0
+        case "scroll":
+            let options = try CommandOptions(rest, valueOptions: ["serial", "amount"], flagOptions: ["usb"])
+            guard let raw = options.positionals.first,
+                  let direction = ScrollDirection(rawValue: raw.lowercased())
+            else { throw CLIError.usage("Use ui scroll up|down|left|right [--amount 0..1].") }
+            let serial = try await DeviceResolver.resolve(toolbox: toolbox, options: options)
+            writeStandardOutput(try await toolbox.actions.scroll(
+                serial: serial, direction: direction,
+                amount: try options.double("amount", default: 0.6)
+            ))
+            return 0
+        case "drag":
+            let options = try CommandOptions(rest, valueOptions: ["serial", "duration"], flagOptions: ["usb"])
+            guard options.positionals.count >= 4,
+                  let x1 = Int(options.positionals[0]), let y1 = Int(options.positionals[1]),
+                  let x2 = Int(options.positionals[2]), let y2 = Int(options.positionals[3])
+            else { throw CLIError.usage("Use ui drag X1 Y1 X2 Y2 [--duration MS].") }
+            let serial = try await DeviceResolver.resolve(toolbox: toolbox, options: options)
+            try await toolbox.actions.drag(
+                serial: serial, x1: x1, y1: y1, x2: x2, y2: y2,
+                durationMS: try options.integer("duration", default: 600)
+            )
+            writeStandardOutput("dragged")
+            return 0
+        case "wait":
+            let options = try CommandOptions(
+                rest, valueOptions: ["serial", "text", "id", "desc", "timeout"], flagOptions: ["usb"]
+            )
+            let serial = try await DeviceResolver.resolve(toolbox: toolbox, options: options)
+            let element = try await toolbox.actions.waitForElement(
+                serial: serial,
+                text: options.string("text"), id: options.string("id"), desc: options.string("desc"),
+                timeout: try options.double("timeout", default: 15)
+            )
+            writeStandardOutput("found \(element.label) at \(element.bounds.centerX),\(element.bounds.centerY)")
+            return 0
+        case "nav":
+            let options = try CommandOptions(rest, valueOptions: ["serial"], flagOptions: ["usb"])
+            guard let action = options.positionals.first else {
+                throw CLIError.usage("Use ui nav back|home|recents.")
+            }
+            let serial = try await DeviceResolver.resolve(toolbox: toolbox, options: options)
+            try await toolbox.actions.nav(serial: serial, action: action)
+            writeStandardOutput("pressed \(action)")
+            return 0
+        case "notifications":
+            let options = try CommandOptions(rest, valueOptions: ["serial", "limit"], flagOptions: ["json", "usb"])
+            let serial = try await DeviceResolver.resolve(toolbox: toolbox, options: options)
+            let items = try await toolbox.actions.notifications(
+                serial: serial, limit: try options.integer("limit", default: 50)
+            )
+            if options.flags.contains("json") { writeStandardOutput(try encode(items)) }
+            else {
+                for item in items {
+                    writeStandardOutput("\(item.package)\t\(item.summary)")
+                }
+            }
             return 0
         default:
             throw CLIError.usage("Unknown ui subcommand '\(subcommand)'.")
@@ -326,6 +436,11 @@ enum AgentCLI {
             return false
         }
     }
+}
+
+private struct SnapshotJSON: Encodable {
+    let snapshot: PhoneSnapshot
+    let screenshot: String?
 }
 
 enum DeviceResolver {

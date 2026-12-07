@@ -16,8 +16,16 @@ motomirrorctl apps list --system --json
 motomirrorctl apps current --json
 motomirrorctl apps launch com.android.settings
 motomirrorctl ui dump --json
+motomirrorctl ui snapshot --screenshot /tmp/phone.png
 motomirrorctl ui find --text "Search settings" --json
 motomirrorctl ui tap --text "Search settings"
+motomirrorctl ui tap --index 3
+motomirrorctl ui longpress --text "Wi-Fi"
+motomirrorctl ui scroll down
+motomirrorctl ui drag 540 1600 540 800 --duration 600
+motomirrorctl ui wait --text "Battery" --timeout 10
+motomirrorctl ui nav back
+motomirrorctl ui notifications --limit 10
 motomirrorctl ui text "battery"
 motomirrorctl ui key KEYCODE_BACK
 motomirrorctl ui swipe 540 1600 540 800
@@ -50,14 +58,15 @@ the app stops mDNS recovery.
 
 ## MCP server
 
-`motomirrorctl mcp` is a stdio JSON-RPC MCP server. It exposes 27 tools,
+`motomirrorctl mcp` is a stdio JSON-RPC MCP server. It exposes 34 tools,
 including:
 
 `devices_list`, `device_info`, `screenshot`, `apps_list`, `apps_current`,
 `apps_launch`, `apps_stop`, `apps_install`, `apps_uninstall`, `open_url`,
-`ui_dump`, `ui_find`, `ui_tap`, `input_text`, `input_key`, `swipe`,
-`files_push`, `files_pull`, `files_ls`, `shell`, `screen`, `volume`, `logcat`,
-`wait_for_app`, `mirror_start`, `mirror_stop`, `mirror_status`.
+`ui_dump`, `ui_snapshot`, `ui_find`, `ui_tap`, `ui_longpress`, `ui_scroll`,
+`ui_drag`, `ui_wait`, `ui_navigate`, `notifications`, `input_text`, `input_key`,
+`swipe`, `files_push`, `files_pull`, `files_ls`, `shell`, `screen`, `volume`,
+`logcat`, `wait_for_app`, `mirror_start`, `mirror_stop`, `mirror_status`.
 
 Example MCP client configuration:
 
@@ -134,8 +143,15 @@ motomirrorctl --usb apps current
 | Install/uninstall APK | `apps install`, `apps uninstall` | no |
 | Open URL/deep link | `open` | yes |
 | UI hierarchy | `ui dump` | yes |
+| Numbered snapshot + screenshot | `ui snapshot` | yes |
 | Find element | `ui find` | yes |
-| Tap element/coordinates | `ui tap` | yes |
+| Tap element/coordinates/index | `ui tap` | yes |
+| Long press | `ui longpress` | yes (gesture path) |
+| Scroll by direction | `ui scroll` | yes |
+| Drag | `ui drag` | yes |
+| Wait for element | `ui wait` | yes |
+| Back/home/recents | `ui nav` | yes |
+| Active notifications | `ui notifications` | yes |
 | Type text | `ui text` | yes |
 | Key event | `ui key` | yes |
 | Swipe | `ui swipe` | yes |
@@ -152,10 +168,38 @@ motomirrorctl --usb apps current
 | USB-only transport | `--usb` | yes (guard) |
 | Agent panel in app | App sidebar → Agent | UI verified |
 
+## Companion app: no Wireless debugging
+
+`companion/` is an Android app that gives an agent remote access through an
+accessibility service instead of adb. The phone dials an outbound,
+token-authenticated relay on the Mac, so it needs no inbound port and no
+Wireless debugging toggle.
+
+```bash
+motomirrorctl companion serve        # start the relay, print address + token
+motomirrorctl companion status
+motomirrorctl companion snapshot
+motomirrorctl companion tap --text Settings
+motomirrorctl companion text "hello"
+motomirrorctl companion screenshot --out /tmp/phone.png
+```
+
+The relay binds port 8765 and requires the pairing token. Keep it on the LAN or
+a Tailscale tailnet. See the README and
+[docs/RESEARCH-ANDROID-COMPUTER-USE.md](RESEARCH-ANDROID-COMPUTER-USE.md) for the
+design and prior art.
+
+The packaged agent skill is
+[docs/skills/phone-use/SKILL.md](skills/phone-use/SKILL.md); install it with
+`make install-skill`.
+
 ## Safety
 
 - The MCP server and HTTP-free CLI run locally. Do not expose them over a
   network.
+- The companion relay listens on TCP 8765 and requires its pairing token.
+  Treat the token like a password and keep the relay on a trusted network or
+  tailnet.
 - `shell` runs arbitrary commands on the phone with the phone's shell user.
   Treat it like a local terminal.
 - `apps install` only installs a local APK path; `apps uninstall` removes a

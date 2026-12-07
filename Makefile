@@ -37,6 +37,10 @@ install-cli: build
 	cp .build/debug/motomirrorctl $$HOME/.local/bin/motomirrorctl
 	chmod +x $$HOME/.local/bin/motomirrorctl
 
+install-skill:
+	mkdir -p $$HOME/.agents/skills/phone-use
+	cp docs/skills/phone-use/SKILL.md $$HOME/.agents/skills/phone-use/SKILL.md
+
 clean:
 	rm -rf .build dist
 	rm -rf Resources/AppIcon.icns Resources/AppIcon.iconset

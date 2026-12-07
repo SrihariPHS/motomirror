@@ -51,8 +51,15 @@ actor AgentToolbox {
             AgentToolSpec(name: "apps_uninstall", description: "Uninstall a package.", inputSchema: schema([("serial", serial), ("package", ["type": "string"])], required: ["package"])),
             AgentToolSpec(name: "open_url", description: "Open a URL or deep link on the phone.", inputSchema: schema([("serial", serial), ("url", ["type": "string"])], required: ["url"])),
             AgentToolSpec(name: "ui_dump", description: "Dump the accessibility UI hierarchy.", inputSchema: schema([("serial", serial)])),
+            AgentToolSpec(name: "ui_snapshot", description: "Short numbered list of interactable elements, in reading order. Use the index with ui_tap. Optionally capture a screenshot.", inputSchema: schema([("serial", serial), ("maxItems", ["type": "integer"]), ("includeScreenshot", ["type": "boolean"]), ("path", ["type": "string"])])),
             AgentToolSpec(name: "ui_find", description: "Find UI elements by text, resource id, or content description.", inputSchema: schema([("serial", serial), ("text", ["type": "string"]), ("id", ["type": "string"]), ("desc", ["type": "string"])])),
-            AgentToolSpec(name: "ui_tap", description: "Tap a UI element by text/id/desc, or coordinates.", inputSchema: schema([("serial", serial), ("text", ["type": "string"]), ("id", ["type": "string"]), ("desc", ["type": "string"]), ("x", ["type": "integer"]), ("y", ["type": "integer"])])),
+            AgentToolSpec(name: "ui_tap", description: "Tap a UI element by snapshot index, text/id/desc, or coordinates.", inputSchema: schema([("serial", serial), ("index", ["type": "integer"]), ("text", ["type": "string"]), ("id", ["type": "string"]), ("desc", ["type": "string"]), ("x", ["type": "integer"]), ("y", ["type": "integer"])])),
+            AgentToolSpec(name: "ui_longpress", description: "Press and hold an element or coordinates.", inputSchema: schema([("serial", serial), ("text", ["type": "string"]), ("id", ["type": "string"]), ("desc", ["type": "string"]), ("x", ["type": "integer"]), ("y", ["type": "integer"]), ("durationMS", ["type": "integer"])])),
+            AgentToolSpec(name: "ui_scroll", description: "Scroll the screen to reveal content up, down, left, or right.", inputSchema: schema([("serial", serial), ("direction", ["type": "string", "enum": ["up", "down", "left", "right"]]), ("amount", ["type": "number"])], required: ["direction"])),
+            AgentToolSpec(name: "ui_drag", description: "Drag between two points, for sliders and reordering.", inputSchema: schema([("serial", serial), ("x1", ["type": "integer"]), ("y1", ["type": "integer"]), ("x2", ["type": "integer"]), ("y2", ["type": "integer"]), ("durationMS", ["type": "integer"])], required: ["x1", "y1", "x2", "y2"])),
+            AgentToolSpec(name: "ui_wait", description: "Wait until an element matching text/id/desc appears.", inputSchema: schema([("serial", serial), ("text", ["type": "string"]), ("id", ["type": "string"]), ("desc", ["type": "string"]), ("timeout", ["type": "number"])])),
+            AgentToolSpec(name: "ui_navigate", description: "Press the system back, home, or recents navigation.", inputSchema: schema([("serial", serial), ("action", ["type": "string", "enum": ["back", "home", "recents"]])], required: ["action"])),
+            AgentToolSpec(name: "notifications", description: "Read active notifications (package, title, text).", inputSchema: schema([("serial", serial), ("limit", ["type": "integer"])])),
             AgentToolSpec(name: "input_text", description: "Type text into the focused field.", inputSchema: schema([("serial", serial), ("text", ["type": "string"])], required: ["text"])),
             AgentToolSpec(name: "input_key", description: "Send an Android key event name.", inputSchema: schema([("serial", serial), ("key", ["type": "string"])], required: ["key"])),
             AgentToolSpec(name: "swipe", description: "Swipe between two points.", inputSchema: schema([("serial", serial), ("x1", ["type": "integer"]), ("y1", ["type": "integer"]), ("x2", ["type": "integer"]), ("y2", ["type": "integer"]), ("durationMS", ["type": "integer"])], required: ["x1", "y1", "x2", "y2"])),
@@ -112,32 +119,90 @@ actor AgentToolbox {
                 return .init(text: "Opened URL")
             case "ui_dump":
                 return .init(text: try encode(try await actions.hierarchy(serial: serial)))
-            case "ui_find", "ui_tap":
-                let hierarchy = try await actions.hierarchy(serial: serial)
+            case "ui_snapshot":
+                let snapshot = try await actions.snapshot(
+                    serial: serial, maximumItems: argumentInt("maxItems", arguments) ?? 200
+                )
+                guard arguments["includeScreenshot"] as? Bool == true else {
+                    return .init(text: snapshot.render())
+                }
+                let data = try await client.screenshot(serial: serial)
+                let requested = (arguments["path"] as? String)?.trimmingCharacters(in: .whitespaces)
+                let path = requested?.isEmpty == false
+                    ? expandedPath(requested!)
+                    : "/tmp/motomirror-mcp-\(Int(Date().timeIntervalSince1970)).png"
+                try ensureParent(path)
+                try data.write(to: URL(fileURLWithPath: path), options: .atomic)
+                return .init(
+                    text: snapshot.render() + "\nScreenshot: \(path)",
+                    imageBase64: data.base64EncodedString()
+                )
+            case "ui_find", "ui_tap", "ui_longpress":
+                if name == "ui_tap", let index = argumentInt("index", arguments) {
+                    let item = try await actions.tap(serial: serial, index: index)
+                    return .init(text: "Tapped #\(item.index) \(item.label) at \(item.centerX),\(item.centerY)")
+                }
                 if name == "ui_tap", let x = argumentInt("x", arguments), let y = argumentInt("y", arguments) {
                     try await actions.tap(serial: serial, x: x, y: y)
                     return .init(text: "Tapped \(x),\(y)")
                 }
-                let matches = hierarchy.elements.filter { element in
-                    if let text = arguments["text"] as? String, !text.isEmpty {
-                        return element.text?.localizedCaseInsensitiveContains(text) == true
-                    }
-                    if let id = arguments["id"] as? String, !id.isEmpty {
-                        return element.resourceID?.localizedCaseInsensitiveContains(id) == true
-                    }
-                    if let desc = arguments["desc"] as? String, !desc.isEmpty {
-                        return element.contentDescription?.localizedCaseInsensitiveContains(desc) == true
-                    }
-                    return false
+                let hierarchy = try await actions.hierarchy(serial: serial)
+                let matches = hierarchy.elements.filter {
+                    $0.matches(
+                        text: arguments["text"] as? String,
+                        id: arguments["id"] as? String,
+                        desc: arguments["desc"] as? String
+                    )
                 }
-                if name == "ui_tap" {
+                if name != "ui_find" {
                     guard let first = matches.first else {
                         throw MotoMirrorError.invalidInput("No UI element matched.")
+                    }
+                    if name == "ui_longpress" {
+                        try await actions.longPress(
+                            serial: serial, x: first.bounds.centerX, y: first.bounds.centerY,
+                            durationMS: argumentInt("durationMS", arguments) ?? 800
+                        )
+                        return .init(text: "Long-pressed \(first.label) at \(first.bounds.centerX),\(first.bounds.centerY)")
                     }
                     try await actions.tap(serial: serial, x: first.bounds.centerX, y: first.bounds.centerY)
                     return .init(text: "Tapped \(first.label) at \(first.bounds.centerX),\(first.bounds.centerY)")
                 }
                 return .init(text: try encode(matches))
+            case "ui_scroll":
+                let raw = ((arguments["direction"] as? String) ?? "down").lowercased()
+                guard let direction = ScrollDirection(rawValue: raw) else {
+                    throw MotoMirrorError.invalidInput("direction must be up, down, left, or right.")
+                }
+                return .init(text: try await actions.scroll(
+                    serial: serial, direction: direction,
+                    amount: (arguments["amount"] as? Double) ?? 0.6
+                ))
+            case "ui_drag":
+                try await actions.drag(
+                    serial: serial,
+                    x1: try requiredInt("x1", arguments), y1: try requiredInt("y1", arguments),
+                    x2: try requiredInt("x2", arguments), y2: try requiredInt("y2", arguments),
+                    durationMS: argumentInt("durationMS", arguments) ?? 600
+                )
+                return .init(text: "Dragged")
+            case "ui_wait":
+                let element = try await actions.waitForElement(
+                    serial: serial,
+                    text: arguments["text"] as? String,
+                    id: arguments["id"] as? String,
+                    desc: arguments["desc"] as? String,
+                    timeout: (arguments["timeout"] as? Double) ?? 15
+                )
+                return .init(text: "Found \(element.label) at \(element.bounds.centerX),\(element.bounds.centerY)")
+            case "ui_navigate":
+                let action = try requiredString("action", arguments)
+                try await actions.nav(serial: serial, action: action)
+                return .init(text: "Pressed \(action)")
+            case "notifications":
+                return .init(text: try encode(try await actions.notifications(
+                    serial: serial, limit: argumentInt("limit", arguments) ?? 50
+                )))
             case "input_text":
                 try await actions.inputText(serial: serial, text: try requiredString("text", arguments))
                 return .init(text: "Typed text")

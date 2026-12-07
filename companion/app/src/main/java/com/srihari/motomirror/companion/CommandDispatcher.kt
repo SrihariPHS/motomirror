@@ -1,0 +1,354 @@
+package com.srihari.motomirror.companion
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.os.BatteryManager
+import android.os.Build
+import android.os.PowerManager
+import android.util.Base64
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+
+/**
+ * Executes one JSON command from the relay and returns one JSON result.
+ * Commands are serialized by the relay connection, so simple mutable state
+ * (the last snapshot) is safe.
+ */
+class CommandDispatcher(private val context: Context) {
+    private var lastNodes: List<JSONObject> = emptyList()
+
+    fun handle(request: JSONObject): JSONObject {
+        val id = request.optString("id")
+        val command = request.optString("cmd")
+        val arguments = request.optJSONObject("args") ?: JSONObject()
+        val response = JSONObject().put("id", id).put("type", "result")
+        return try {
+            response.put("ok", true).put("result", execute(command, arguments))
+        } catch (error: Exception) {
+            response.put("ok", false)
+                .put("error", error.message ?: error.javaClass.simpleName)
+        }
+    }
+
+    private fun execute(command: String, args: JSONObject): Any {
+        val service = PhoneAccessibilityService.instance
+        return when (command) {
+            "status", "deviceInfo", "info" -> deviceInfo()
+            "snapshot" -> {
+                val maximum = args.optInt("maxNodes", 400)
+                val svc = requireService(service)
+                var snapshot = svc.snapshot(maximum)
+                // A window transition can expose no root for a moment; retry once or twice.
+                var attempts = 0
+                while ((snapshot.optBoolean("rootAvailable") == false ||
+                        (snapshot.optJSONArray("nodes")?.length() ?: 0) == 0) && attempts < 2
+                ) {
+                    Thread.sleep(300)
+                    snapshot = svc.snapshot(maximum)
+                    attempts++
+                }
+                val raw = snapshot.optJSONArray("nodes") ?: JSONArray()
+                val parsed = (0 until raw.length()).map { raw.getJSONObject(it) }
+                val nodes = if (args.optBoolean("raw", false)) parsed.take(maximum) else distill(parsed, maximum)
+                lastNodes = nodes
+                val numbered = JSONArray()
+                nodes.forEachIndexed { index, node ->
+                    numbered.put(JSONObject(node.toString()).put("index", index))
+                }
+                snapshot.put("nodes", numbered).put("elementCount", nodes.size)
+            }
+            "wait" -> {
+                val svc = requireService(service)
+                val deadline = System.currentTimeMillis() + args.optLong("timeout", 15) * 1000
+                val text = args.optText("text")
+                val id = args.optText("id")
+                val desc = args.optText("desc")
+                if (text == null && id == null && desc == null) {
+                    throw IllegalArgumentException("Give text, id, or desc to wait for")
+                }
+                while (System.currentTimeMillis() < deadline) {
+                    val candidates = svc.snapshot().optJSONArray("nodes") ?: JSONArray()
+                    for (position in 0 until candidates.length()) {
+                        val node = candidates.getJSONObject(position)
+                        val matched =
+                            (text == null || node.optString("text").contains(text, true) ||
+                                node.optString("desc").contains(text, true)) &&
+                            (id == null || node.optString("id").contains(id, true)) &&
+                            (desc == null || node.optString("desc").contains(desc, true))
+                        if (matched) {
+                            return JSONObject()
+                                .put("found", true)
+                                .put("text", node.optString("text"))
+                                .put("desc", node.optString("desc"))
+                                .put("x", node.optInt("x") + node.optInt("w") / 2)
+                                .put("y", node.optInt("y") + node.optInt("h") / 2)
+                        }
+                    }
+                    Thread.sleep(400)
+                }
+                throw IllegalStateException("Timed out waiting for the element")
+            }
+            "tap" -> {
+                val svc = requireService(service)
+                val target = resolveTarget(svc, args)
+                if (!target.tap(svc)) throw IllegalStateException("Tap gesture was rejected.")
+                JSONObject().put("tapped", target.description)
+            }
+            "longPress", "longpress", "long_press" -> {
+                val svc = requireService(service)
+                val target = resolveTarget(svc, args)
+                val duration = args.optLong("duration", 800).coerceIn(300, 10_000)
+                if (!target.longPress(svc, duration)) {
+                    throw IllegalStateException("Long-press gesture was rejected.")
+                }
+                JSONObject().put("longPressed", target.description)
+            }
+            "click" -> {
+                val clicked = requireService(service).click(
+                    args.optText("text"), args.optText("id"), args.optText("desc")
+                )
+                if (!clicked) throw IllegalStateException("No matching clickable element.")
+                JSONObject().put("clicked", true)
+            }
+            "focus" -> {
+                val focused = requireService(service).focus(
+                    args.optText("text"), args.optText("id"), args.optText("desc")
+                )
+                if (!focused) throw IllegalStateException("No matching element to focus.")
+                JSONObject().put("focused", true)
+            }
+            "type", "setText", "text" -> {
+                val text = args.optString("text")
+                if (text.isEmpty()) throw IllegalArgumentException("text is required")
+                val typed = requireService(service).setText(
+                    text, args.optText("targetText"), args.optText("targetId")
+                )
+                if (!typed) throw IllegalStateException("No focused editable field.")
+                JSONObject().put("typed", text.length)
+            }
+            "swipe" -> {
+                val done = requireService(service).swipe(
+                    args.optDouble("x1").toFloat(), args.optDouble("y1").toFloat(),
+                    args.optDouble("x2").toFloat(), args.optDouble("y2").toFloat(),
+                    args.optLong("duration", 300)
+                )
+                if (!done) throw IllegalStateException("Swipe gesture was rejected.")
+                JSONObject().put("swiped", true)
+            }
+            "pinch" -> {
+                val scale = args.optDouble("scale", 2.0).toFloat()
+                val done = requireService(service).pinch(
+                    args.optDouble("x", 540.0).toFloat(),
+                    args.optDouble("y", 1200.0).toFloat(),
+                    scale, args.optLong("duration", 400)
+                )
+                if (!done) throw IllegalStateException("Pinch gesture was rejected.")
+                JSONObject().put("pinched", scale)
+            }
+            "scroll" -> {
+                val direction = args.optString("direction", "down")
+                val forward = args.optBoolean("forward", direction == "down" || direction == "right")
+                val scrolled = requireService(service).scroll(direction, forward)
+                if (!scrolled) throw IllegalStateException("No scrollable element.")
+                JSONObject().put("scrolled", direction)
+            }
+            "key", "global" -> {
+                val action = args.optString("action", args.optString("name"))
+                if (action.isEmpty()) throw IllegalArgumentException("action is required")
+                val done = requireService(service).globalAction(action)
+                if (!done) throw IllegalStateException("Unsupported or failed global action: $action")
+                JSONObject().put("action", action)
+            }
+            "screenshot" -> screenshot()
+            "notifications" -> JSONObject()
+                .put("notifications", PhoneNotificationListener.active())
+            "clipboard" -> clipboard(args)
+            "apps" -> apps(args)
+            "current" -> JSONObject().put(
+                "package", PhoneAccessibilityService.instance?.lastPackage ?: JSONObject.NULL
+            )
+            "launch" -> launch(args.optString("package"))
+            "openUrl", "open" -> openUrl(args.optString("url"))
+            "ping" -> JSONObject().put("pong", System.currentTimeMillis())
+            else -> throw IllegalArgumentException("Unknown command: $command")
+        }
+    }
+
+    // MARK: - Targets
+
+    private inner class Target(
+        val x: Float,
+        val y: Float,
+        val description: String
+    ) {
+        fun tap(service: PhoneAccessibilityService): Boolean = service.tap(x, y)
+        fun longPress(service: PhoneAccessibilityService, duration: Long): Boolean =
+            service.longPress(x, y, duration)
+    }
+
+    private fun resolveTarget(service: PhoneAccessibilityService, args: JSONObject): Target {
+        if (args.has("x") && args.has("y")) {
+            return Target(
+                args.optDouble("x").toFloat(),
+                args.optDouble("y").toFloat(),
+                "${args.optDouble("x")},${args.optDouble("y")}"
+            )
+        }
+        if (args.has("index")) {
+            val index = args.optInt("index")
+            val node = lastNodes.firstOrNull { it.optInt("index") == index }
+                ?: throw IllegalArgumentException("No element #$index; take a snapshot first.")
+            return Target(
+                node.optDouble("x").toFloat() + node.optInt("w") / 2f,
+                node.optDouble("y").toFloat() + node.optInt("h") / 2f,
+                "#$index ${node.optString("text").ifEmpty { node.optString("desc") }}"
+            )
+        }
+        val snapshotNodes = currentNodeSnapshot()
+        val text = args.optText("text")
+        val id = args.optText("id")
+        val desc = args.optText("desc")
+        val node = snapshotNodes.firstOrNull { candidate ->
+            (text == null || candidate.optString("text").contains(text, true) ||
+                candidate.optString("desc").contains(text, true)) &&
+                (id == null || candidate.optString("id").contains(id, true)) &&
+                (desc == null || candidate.optString("desc").contains(desc, true))
+        } ?: throw IllegalArgumentException("No UI element matched.")
+        return Target(
+            node.optDouble("x").toFloat() + node.optInt("w") / 2f,
+            node.optDouble("y").toFloat() + node.optInt("h") / 2f,
+            node.optString("text").ifEmpty { node.optString("desc") }
+        )
+    }
+
+    /** Keeps labelled or actionable nodes, removes duplicates, orders top-to-bottom. */
+    private fun distill(nodes: List<JSONObject>, maximum: Int): List<JSONObject> {
+        val seen = HashSet<String>()
+        val items = ArrayList<JSONObject>()
+        for (node in nodes) {
+            val width = node.optInt("w")
+            val height = node.optInt("h")
+            if (width <= 0 || height <= 0) continue
+            val label = node.optString("text")
+                .ifEmpty { node.optString("desc") }
+                .ifEmpty { node.optString("hint") }
+            if (label.isEmpty() && !node.optBoolean("clickable") && !node.optBoolean("editable")) continue
+            val key = "$label|${node.optInt("x")},${node.optInt("y")},$width,$height"
+            if (!seen.add(key)) continue
+            items.add(node)
+        }
+        items.sortWith(compareBy({ it.optInt("y") }, { it.optInt("x") }))
+        return items.take(maximum)
+    }
+
+    private fun currentNodeSnapshot(): List<JSONObject> {
+        val service = PhoneAccessibilityService.instance ?: return emptyList()
+        val nodes = service.snapshot().optJSONArray("nodes") ?: return emptyList()
+        return (0 until nodes.length()).map { nodes.getJSONObject(it) }
+    }
+
+    // MARK: - Device features
+
+    private fun deviceInfo(): JSONObject {
+        val power = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+        val battery = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+        val version = try {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        } catch (_: Exception) {
+            "unknown"
+        }
+        return JSONObject()
+            .put("model", Build.MODEL)
+            .put("manufacturer", Build.MANUFACTURER)
+            .put("android", Build.VERSION.RELEASE)
+            .put("sdk", Build.VERSION.SDK_INT)
+            .put("version", version ?: "unknown")
+            .put("accessibility", PhoneAccessibilityService.isRunning())
+            .put("notificationListener", PhoneNotificationListener.instance != null)
+            .put("screenOn", power.isInteractive)
+            .put("battery", battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY))
+            .put("charging", battery.isCharging)
+            .put(
+                "currentApp",
+                PhoneAccessibilityService.instance?.lastPackage ?: JSONObject.NULL
+            )
+    }
+
+    private fun screenshot(): JSONObject {
+        val bitmap = requireService(PhoneAccessibilityService.instance).screenshot()
+            ?: throw IllegalStateException("Screenshot is unavailable (API < 30, secure window, or rate limit).")
+        val stream = ByteArrayOutputStream()
+        bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
+        val bytes = stream.toByteArray()
+        val payload = JSONObject()
+            .put("width", bitmap.width)
+            .put("height", bitmap.height)
+            .put("format", "png")
+            .put("base64", Base64.encodeToString(bytes, Base64.NO_WRAP))
+        bitmap.recycle()
+        return payload
+    }
+
+    private fun clipboard(args: JSONObject): JSONObject {
+        val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        return when (args.optString("action", "get")) {
+            "set" -> {
+                manager.setPrimaryClip(ClipData.newPlainText("MotoMirror", args.optString("text")))
+                JSONObject().put("set", true)
+            }
+            else -> {
+                val clip = manager.primaryClip
+                val text = if (clip != null && clip.itemCount > 0) {
+                    clip.getItemAt(0).coerceToText(context).toString()
+                } else {
+                    ""
+                }
+                JSONObject().put("text", text)
+            }
+        }
+    }
+
+    private fun apps(args: JSONObject): JSONObject {
+        return when (args.optString("action", "current")) {
+            "launch" -> launch(args.optString("package"))
+            "current" -> JSONObject()
+                .put("package", PhoneAccessibilityService.instance?.lastPackage ?: JSONObject.NULL)
+            "list" -> {
+                val packages = context.packageManager.getInstalledPackages(0)
+                    .map { it.packageName }
+                    .sorted()
+                JSONObject().put("packages", JSONArray(packages))
+            }
+            else -> throw IllegalArgumentException("apps action must be list, current, or launch")
+        }
+    }
+
+    private fun launch(packageName: String): JSONObject {
+        if (packageName.isEmpty()) throw IllegalArgumentException("package is required")
+        val intent = context.packageManager.getLaunchIntentForPackage(packageName)
+            ?: throw IllegalArgumentException("No launcher activity for $packageName")
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(intent)
+        return JSONObject().put("launched", packageName)
+    }
+
+    private fun openUrl(url: String): JSONObject {
+        if (url.isEmpty()) throw IllegalArgumentException("url is required")
+        val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(intent)
+        return JSONObject().put("opened", url)
+    }
+
+    private fun requireService(service: PhoneAccessibilityService?): PhoneAccessibilityService =
+        service ?: throw IllegalStateException(
+            "Accessibility service is off. Enable MotoMirror phone control in Settings > Accessibility."
+        )
+}
+
+private fun JSONObject.optText(key: String): String? =
+    if (has(key) && !isNull(key)) optString(key).takeIf { it.isNotEmpty() } else null
