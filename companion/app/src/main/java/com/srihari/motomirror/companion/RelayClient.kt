@@ -11,6 +11,9 @@ import java.io.OutputStreamWriter
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.util.UUID
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 
 /**
  * One outbound, token-authenticated TCP connection to the MotoMirror relay.
@@ -51,9 +54,17 @@ class RelayClient(
     private fun loop() {
         var backoff = 1_000L
         while (running) {
-            val host = settings.relayHost
-            val port = settings.relayPort
             val token = settings.token
+            var host = settings.relayHost
+            var port = settings.relayPort
+            if (host.isEmpty() && token.isNotEmpty()) {
+                status = "Looking for a relay on this network"
+                val found = RelayDiscovery.discover(context)
+                if (found != null) {
+                    host = found.first
+                    port = found.second
+                }
+            }
             if (host.isEmpty() || token.isEmpty()) {
                 status = "Not configured"
                 sleep(3_000)
@@ -67,10 +78,23 @@ class RelayClient(
                 connection.soTimeout = 45_000
                 val reader = BufferedReader(InputStreamReader(connection.getInputStream()))
                 val writer = BufferedWriter(OutputStreamWriter(connection.getOutputStream()))
-                send(writer, hello(token))
-                val welcome = JSONObject(
+                val clientNonce = UUID.randomUUID().toString().replace("-", "")
+                send(writer, hello(clientNonce))
+                val first = JSONObject(
                     reader.readLine() ?: throw IOException("relay closed the connection")
                 )
+                val welcome = if (first.optString("type") == "challenge") {
+                    send(
+                        writer,
+                        JSONObject().put("type", "auth").put(
+                            "proof",
+                            proof(token, first.optString("nonce"), clientNonce, "phone")
+                        )
+                    )
+                    JSONObject(reader.readLine() ?: throw IOException("relay closed during auth"))
+                } else {
+                    first
+                }
                 if (welcome.optString("type") != "welcome") {
                     throw IOException(welcome.optString("error", "relay rejected this phone"))
                 }
@@ -107,15 +131,16 @@ class RelayClient(
         status = "Stopped"
     }
 
-    private fun hello(token: String): JSONObject {
+    private fun hello(clientNonce: String): JSONObject {
         val capabilities = mutableListOf("snapshot", "tap", "longPress", "swipe", "pinch", "type", "key")
         if (PhoneAccessibilityService.isRunning()) {
             capabilities += listOf("click", "scroll", "screenshot")
         }
         return JSONObject()
             .put("type", "hello")
-            .put("token", token)
-            .put("protocol", 1)
+            .put("role", "phone")
+            .put("nonce", clientNonce)
+            .put("protocol", 2)
             .put(
                 "device",
                 JSONObject()
@@ -126,6 +151,14 @@ class RelayClient(
                     .put("accessibility", PhoneAccessibilityService.isRunning())
             )
             .put("capabilities", org.json.JSONArray(capabilities))
+    }
+
+    /** HMAC-SHA256 over the fresh server nonce, our nonce, and our role. */
+    private fun proof(token: String, serverNonce: String, clientNonce: String, role: String): String {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(token.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+        val digest = mac.doFinal("$serverNonce:$clientNonce:$role".toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
     }
 
     private fun send(writer: BufferedWriter, message: JSONObject) {

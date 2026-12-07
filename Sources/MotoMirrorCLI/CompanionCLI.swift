@@ -11,12 +11,13 @@ enum CompanionCLI {
         let rest = Array(arguments.dropFirst())
         switch subcommand {
         case "serve": return try await serve(rest)
+        case "addresses": return try await addresses(rest)
         case "status": return try await status(rest)
         case "call": return try await call(rest)
         case "pair": return try await pair(rest)
         case "snapshot", "tap", "text", "key", "scroll", "swipe", "longpress",
              "pinch", "screenshot", "notifications", "apps", "open", "clipboard",
-             "current", "wait":
+             "current", "wait", "volume", "media", "paste":
             return try await shortcut(subcommand, rest)
         default:
             throw CLIError.usage(usage)
@@ -25,19 +26,24 @@ enum CompanionCLI {
 
     static let usage = """
     motomirrorctl companion serve [--port 8765] [--token TOKEN] [--host HOST]
+                                  [--advertise auto|lan|tailscale]
+    motomirrorctl companion addresses [--json]
     motomirrorctl companion status [--host H] [--port P] [--token T]
     motomirrorctl companion pair --host H [--port P] [--token T]
     motomirrorctl companion call CMD [--args JSON]
     motomirrorctl companion snapshot|tap|text|key|scroll|swipe|longpress|pinch
     motomirrorctl companion screenshot --out PATH
     motomirrorctl companion notifications|apps|open|clipboard|current
+    motomirrorctl companion volume [get|set --level N]
+    motomirrorctl companion media [play|pause|playPause|next|previous]
+    motomirrorctl companion paste TEXT
     """
 
     // MARK: serve
 
     private static func serve(_ arguments: [String]) async throws -> Int32 {
         let options = try CommandOptions(
-            arguments, valueOptions: ["port", "token", "host"], flagOptions: ["json"]
+            arguments, valueOptions: ["port", "token", "host", "advertise"], flagOptions: ["json"]
         )
         let port = try options.integer("port", default: 8765)
         guard (1...65535).contains(port) else {
@@ -51,13 +57,31 @@ enum CompanionCLI {
         try relay.start()
 
         let addresses = localAddresses()
-        let chosenHost = options.string("host") ?? addresses.first ?? "127.0.0.1"
-        let config = CompanionConfig(host: chosenHost, port: port, token: token)
+        let advertise = (options.string("advertise") ?? "auto").lowercased()
+        let tailscale = addresses.first(where: isTailscaleAddress)
+        let lan = addresses.first { !isTailscaleAddress($0) }
+        let chosenHost: String
+        switch advertise {
+        case "tailscale":
+            chosenHost = tailscale ?? lan ?? "127.0.0.1"
+        case "lan":
+            chosenHost = lan ?? tailscale ?? "127.0.0.1"
+        default:
+            chosenHost = lan ?? tailscale ?? "127.0.0.1"
+        }
+        let chosen = options.string("host") ?? chosenHost
+        if advertise == "auto" || advertise == "lan", let tailscale {
+            writeStandardError(
+                "Tailscale address available for anywhere access: \(tailscale) "
+                    + "(use --advertise tailscale)"
+            )
+        }
+        let config = CompanionConfig(host: chosen, port: port, token: token)
         try config.save()
 
         if options.flags.contains("json") {
             let payload: [String: Any] = [
-                "host": chosenHost,
+                "host": chosen,
                 "port": port,
                 "token": token,
                 "addresses": addresses,
@@ -75,6 +99,25 @@ enum CompanionCLI {
         while true {
             try await Task.sleep(nanoseconds: 3_600 * 1_000_000_000)
         }
+    }
+
+    // MARK: addresses
+
+    private static func addresses(_ arguments: [String]) async throws -> Int32 {
+        let options = try CommandOptions(arguments, flagOptions: ["json"])
+        let all = localAddresses()
+        let tailscale = all.filter(isTailscaleAddress)
+        let lan = all.filter { !isTailscaleAddress($0) }
+        if options.flags.contains("json") {
+            let payload: [String: Any] = ["all": all, "lan": lan, "tailscale": tailscale]
+            let data = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys])
+            writeStandardOutput(String(decoding: data, as: UTF8.self))
+        } else {
+            for address in all {
+                writeStandardOutput("\(address)\t\(isTailscaleAddress(address) ? "tailscale" : "lan")")
+            }
+        }
+        return 0
     }
 
     // MARK: control
@@ -134,7 +177,7 @@ enum CompanionCLI {
             valueOptions: [
                 "host", "port", "token", "args", "timeout", "out", "max",
                 "x", "y", "index", "text", "id", "desc", "duration", "scale",
-                "package", "action"
+                "package", "action", "level"
             ],
             flagOptions: ["json"]
         )
@@ -199,6 +242,18 @@ enum CompanionCLI {
             }
         case "current":
             command = "current"
+        case "volume":
+            command = "volume"
+            args["action"] = options.positionals.first ?? "get"
+            if let level = try options.optionalInteger("level") { args["level"] = level }
+        case "media":
+            command = "media"
+            args["action"] = options.positionals.first ?? "playPause"
+        case "paste":
+            command = "paste"
+            let text = options.string("text") ?? options.positionals.joined(separator: " ")
+            guard !text.isEmpty else { throw CLIError.usage("Use companion paste TEXT.") }
+            args["text"] = text
         default:
             break
         }
@@ -267,6 +322,13 @@ enum CompanionCLI {
             throw CLIError.usage("No pairing token. Run companion serve first, or pass --token.")
         }
         return CompanionConfig(host: host, port: port, token: token)
+    }
+
+    /// Tailscale uses the 100.64.0.0/10 range for its addresses.
+    private static func isTailscaleAddress(_ address: String) -> Bool {
+        let parts = address.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4 else { return false }
+        return parts[0] == 100 && parts[1] >= 64 && parts[1] <= 127
     }
 
     /// Every address the relay could be reached on, best first.

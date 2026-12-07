@@ -1,0 +1,121 @@
+# Remote access to your phone
+
+The companion app lets an agent reach the phone without USB and without
+Wireless debugging. The phone dials out to a relay on the Mac, so the phone
+needs no inbound port, and the Mac never needs to be on the phone's network.
+
+```text
+  agent / motomirrorctl
+          │  TCP 8765 (localhost)
+          ▼
+   MotoMirror relay  ◀──── outbound TCP ────  companion app on the phone
+   (launchd, Mac)                              (accessibility service)
+```
+
+Every connection is authenticated with the pairing token using a nonce
+challenge and HMAC-SHA256: the token itself never crosses the wire.
+
+## Same Wi-Fi (default)
+
+1. Start the relay. `motomirrorctl companion serve` prints an address and a
+   token, or the launchd service does it on login:
+
+   ```bash
+   launchctl print gui/$(id -u)/com.srihari.motomirror-relay
+   cat ~/.config/motomirror/companion.json
+   ```
+
+2. Install `companion/app/build/outputs/apk/debug/app-debug.apk` on the phone.
+3. Open **MotoMirror Companion**, press **Discover relay on this network**
+   (Bonjour, `_motomirror._tcp`) or type the address and token.
+4. Enable the accessibility service and press **Save and connect**.
+5. From the Mac: `motomirrorctl companion status`.
+
+## Anywhere access with Tailscale
+
+Tailscale gives the phone and the Mac one private network even behind
+cellular, hotel Wi-Fi or NAT.
+
+1. Install Tailscale on the phone (Play Store or F-Droid) and sign in to the
+   same tailnet as the Mac.
+2. On the Mac, find the tailnet address:
+
+   ```bash
+   motomirrorctl companion addresses
+   # 192.168.7.229  lan
+   # 100.125.122.90 tailscale
+   ```
+
+3. Tell the CLI which address the phone should dial:
+
+   ```bash
+   motomirrorctl companion pair --host 100.125.122.90
+   ```
+
+4. In the app, enter `100.125.122.90` as the relay host (Bonjour usually does
+   not cross the tailnet) and press **Save and connect**.
+5. Verify from anywhere: `motomirrorctl companion status`.
+
+Tailscale notes:
+
+- Android allows one active VPN at a time, so another VPN app will displace it.
+- Keep Tailscale's "always-on VPN" on and exclude it from battery optimization.
+- The relay listens on all interfaces, including the tailnet, so no port
+  forwarding or tunnel is needed.
+- Prefer `--advertise tailscale` when starting a relay by hand if you want the
+  saved config to point at the tailnet address by default.
+
+## Wake-from-anywhere with FCM (optional extension)
+
+Tailscale keeps a lightweight tunnel open, which costs some battery. The
+Find-My-Device pattern is a high-priority Firebase Cloud Messaging push that
+wakes the app briefly, which costs almost nothing while idle. This needs a
+Firebase project you own:
+
+1. Create a Firebase project and an Android app for
+   `com.srihari.motomirror.companion`, then download `google-services.json`
+   into `companion/app/`.
+2. Add the `com.google.gms.google-services` Gradle plugin and the Firebase
+   Messaging dependency.
+3. Have the app register its FCM token with the relay, and send a data message
+   when the relay wants the phone to reconnect.
+4. On the relay side, send through the FCM HTTP v1 API with a service-account
+   JSON key.
+
+The app's `RelayClient` is deliberately transport-agnostic: a push only needs
+to start the service, and the existing reconnect loop does the rest. Without
+Firebase credentials this path is not enabled.
+
+## Battery
+
+- Allow **Ignore battery optimization** in the app (it opens the system
+  dialog).
+- Motorola's own battery manager may still kill background apps: set the
+  companion to **Unrestricted** in Settings → Apps → MotoMirror Companion →
+  Battery.
+- The relay connection uses one TCP socket with exponential backoff
+  (1 s → 120 s) and a 45 s heartbeat, so a dropped network is cheap.
+
+## Security
+
+- The pairing token is a shared secret. It lives in app-private storage on the
+  phone and in `~/.config/motomirror/companion.json` on the Mac.
+- Authentication is challenge-response (HMAC-SHA256); the token is never sent.
+- The relay listens on TCP 8765 on every interface. Keep it on your LAN or a
+  tailnet. Do not port-forward it to the public internet.
+- The accessibility service can read the screen and inject input. Disable it
+  when you do not want that.
+- The companion cannot bypass the phone's lock screen. A locked phone exposes
+  only what the lock screen shows.
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+| --- | --- |
+| `No relay configured` | Run `companion serve` once, or pass `--host/--port/--token`. |
+| Relay rejects the phone | The token in the app differs from `~/.config/motomirror/companion.json`. |
+| Phone never connects | Check the host address the phone can reach (LAN IP vs 100.x), and that the relay is running: `launchctl print gui/$(id -u)/com.srihari.motomirror-relay`. |
+| Discovery finds nothing | mDNS is blocked on many guest/VPN networks; type the address instead. |
+| Discovery finds the relay but never connects | The Mac advertises on every interface (VM and Docker bridges included) and mDNS hands the phone only one address. Type the LAN or Tailscale address. |
+| Accessibility turns off | Installing, force-stopping or updating the app disables it; re-enable in Settings → Accessibility. |
+| Snapshot is empty | The phone is locked or on a transition screen; retry or unlock it. |

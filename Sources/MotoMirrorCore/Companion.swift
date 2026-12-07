@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Network
 
@@ -37,6 +38,20 @@ public enum CompanionJSON {
             difference |= a ^ b
         }
         return difference == 0
+    }
+}
+
+/// Challenge-response authentication. The pairing token is never sent over
+/// the wire; both sides prove they know it by answering a fresh nonce.
+public enum CompanionAuth {
+    public static func proof(
+        token: String, serverNonce: String, clientNonce: String, role: String
+    ) -> String {
+        let key = SymmetricKey(data: Data(token.utf8))
+        let message = Data("\(serverNonce):\(clientNonce):\(role)".utf8)
+        return HMAC<SHA256>.authenticationCode(for: message, using: key)
+            .map { String(format: "%02x", $0) }
+            .joined()
     }
 }
 
@@ -140,6 +155,10 @@ public final class CompanionRelay {
         var buffer = Data()
         var role: String?
         var device: [String: Any]?
+        var pendingRole: String?
+        var pendingDevice: [String: Any]?
+        var clientNonce: String?
+        var serverNonce: String?
 
         init(connection: NWConnection) {
             self.connection = connection
@@ -186,6 +205,8 @@ public final class CompanionRelay {
         listener.newConnectionHandler = { [weak self] connection in
             self?.accept(connection)
         }
+        // Zero-config discovery for the companion app on the same network.
+        listener.service = NWListener.Service(name: "MotoMirror Relay", type: "_motomirror._tcp")
         listener.start(queue: queue)
         self.listener = listener
     }
@@ -251,31 +272,13 @@ public final class CompanionRelay {
     private func handle(_ message: [String: Any], from peer: Peer) {
         let type = message["type"] as? String ?? ""
         if peer.role == nil {
-            guard type == "hello" else {
+            switch type {
+            case "hello": hello(message, from: peer)
+            case "auth": authenticate(message, from: peer)
+            default:
                 send(["type": "error", "error": "Say hello first"], to: peer)
                 close(peer)
-                return
             }
-            let supplied = message["token"] as? String ?? ""
-            guard CompanionJSON.secureEquals(supplied, token) else {
-                log("Rejected a connection with a bad token")
-                send(["type": "error", "error": "Bad token"], to: peer)
-                close(peer)
-                return
-            }
-            let role = message["role"] as? String ?? "phone"
-            peer.role = role
-            if role == "phone" {
-                phone?.connection.cancel()
-                phone = peer
-                peer.device = message["device"] as? [String: Any]
-                let model = (peer.device?["model"] as? String) ?? "Android"
-                log("Phone connected: \(model)")
-            } else {
-                controls[ObjectIdentifier(peer)] = peer
-                log("Control client connected")
-            }
-            send(["type": "welcome", "role": role], to: peer)
             return
         }
 
@@ -323,6 +326,61 @@ public final class CompanionRelay {
         default:
             break
         }
+    }
+
+    private func hello(_ message: [String: Any], from peer: Peer) {
+        let role = message["role"] as? String ?? "phone"
+        let device = message["device"] as? [String: Any]
+        // Legacy clients send the token itself; new ones answer a challenge.
+        if let supplied = message["token"] as? String {
+            guard CompanionJSON.secureEquals(supplied, token) else { return reject(peer) }
+            return complete(peer, role: role, device: device)
+        }
+        guard let clientNonce = message["nonce"] as? String, !clientNonce.isEmpty else {
+            return reject(peer)
+        }
+        let serverNonce = CompanionJSON.token()
+        peer.pendingRole = role
+        peer.pendingDevice = device
+        peer.clientNonce = clientNonce
+        peer.serverNonce = serverNonce
+        send(["type": "challenge", "nonce": serverNonce], to: peer)
+    }
+
+    private func authenticate(_ message: [String: Any], from peer: Peer) {
+        guard let serverNonce = peer.serverNonce,
+              let clientNonce = peer.clientNonce,
+              let role = peer.pendingRole,
+              let proof = message["proof"] as? String
+        else { return reject(peer) }
+        let expected = CompanionAuth.proof(
+            token: token, serverNonce: serverNonce, clientNonce: clientNonce, role: role
+        )
+        guard CompanionJSON.secureEquals(proof, expected) else { return reject(peer) }
+        complete(peer, role: role, device: peer.pendingDevice)
+    }
+
+    private func complete(_ peer: Peer, role: String, device: [String: Any]?) {
+        peer.role = role
+        peer.serverNonce = nil
+        peer.clientNonce = nil
+        if role == "phone" {
+            phone?.connection.cancel()
+            phone = peer
+            peer.device = device
+            let model = (device?["model"] as? String) ?? "Android"
+            log("Phone connected: \(model)")
+        } else {
+            controls[ObjectIdentifier(peer)] = peer
+            log("Control client connected")
+        }
+        send(["type": "welcome", "role": role], to: peer)
+    }
+
+    private func reject(_ peer: Peer) {
+        log("Rejected a connection with a bad token")
+        send(["type": "error", "error": "Bad token"], to: peer)
+        close(peer)
     }
 
     private func send(_ object: [String: Any], to peer: Peer) {
@@ -474,17 +532,40 @@ public final class CompanionControlClient {
 
     public init() {}
 
-    public static func status(config: CompanionConfig) async throws -> [String: Any] {
-        let connection = LineConnection(host: config.host, port: UInt16(config.port))
-        try await connection.connect()
-        defer { connection.close() }
-        try connection.send(["type": "hello", "role": "control", "token": config.token])
+    private static func authenticate(
+        _ connection: LineConnection, config: CompanionConfig
+    ) async throws {
+        let clientNonce = CompanionJSON.token()
+        try connection.send(["type": "hello", "role": "control", "nonce": clientNonce])
+        guard let challengeLine = await connection.nextLine(),
+              let challenge = try? CompanionJSON.object(from: Data(challengeLine.utf8)),
+              challenge["type"] as? String == "challenge",
+              let serverNonce = challenge["nonce"] as? String
+        else {
+            throw MotoMirrorError.invalidInput("The relay rejected this control connection.")
+        }
+        try connection.send([
+            "type": "auth",
+            "proof": CompanionAuth.proof(
+                token: config.token,
+                serverNonce: serverNonce,
+                clientNonce: clientNonce,
+                role: "control"
+            )
+        ])
         guard let welcome = await connection.nextLine(),
               let object = try? CompanionJSON.object(from: Data(welcome.utf8)),
               object["type"] as? String == "welcome"
         else {
             throw MotoMirrorError.invalidInput("The relay rejected this control connection.")
         }
+    }
+
+    public static func status(config: CompanionConfig) async throws -> [String: Any] {
+        let connection = LineConnection(host: config.host, port: UInt16(config.port))
+        try await connection.connect()
+        defer { connection.close() }
+        try await authenticate(connection, config: config)
         try connection.send(["type": "status"])
         guard let line = await connection.nextLine(),
               let reply = try? CompanionJSON.object(from: Data(line.utf8))
@@ -502,13 +583,7 @@ public final class CompanionControlClient {
         let connection = LineConnection(host: config.host, port: UInt16(config.port))
         try await connection.connect()
         defer { connection.close() }
-        try connection.send(["type": "hello", "role": "control", "token": config.token])
-        guard let welcome = await connection.nextLine(),
-              let object = try? CompanionJSON.object(from: Data(welcome.utf8)),
-              object["type"] as? String == "welcome"
-        else {
-            throw MotoMirrorError.invalidInput("The relay rejected this control connection.")
-        }
+        try await authenticate(connection, config: config)
         try connection.send(command.message)
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {

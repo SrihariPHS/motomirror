@@ -5,10 +5,12 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.media.AudioManager
 import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
 import android.util.Base64
+import android.view.KeyEvent
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -124,11 +126,55 @@ class CommandDispatcher(private val context: Context) {
             "type", "setText", "text" -> {
                 val text = args.optString("text")
                 if (text.isEmpty()) throw IllegalArgumentException("text is required")
-                val typed = requireService(service).setText(
-                    text, args.optText("targetText"), args.optText("targetId")
-                )
-                if (!typed) throw IllegalStateException("No focused editable field.")
+                val svc = requireService(service)
+                val typed = svc.setText(text, args.optText("targetText"), args.optText("targetId"))
+                if (!typed) {
+                    // Fall back to clipboard + ACTION_PASTE, which also handles
+                    // editors that refuse ACTION_SET_TEXT.
+                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    clipboard.setPrimaryClip(ClipData.newPlainText("MotoMirror", text))
+                    if (!svc.paste()) throw IllegalStateException("No focused editable field.")
+                }
                 JSONObject().put("typed", text.length)
+            }
+            "paste" -> {
+                val text = args.optString("text")
+                if (text.isEmpty()) throw IllegalArgumentException("text is required")
+                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("MotoMirror", text))
+                if (!requireService(service).paste()) {
+                    throw IllegalStateException("No focused editable field.")
+                }
+                JSONObject().put("pasted", text.length)
+            }
+            "volume" -> {
+                val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                val maximum = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                if (args.optString("action", "get") == "set") {
+                    val level = args.optInt("level", maximum / 2).coerceIn(0, maximum)
+                    audio.setStreamVolume(AudioManager.STREAM_MUSIC, level, 0)
+                }
+                JSONObject()
+                    .put("level", audio.getStreamVolume(AudioManager.STREAM_MUSIC))
+                    .put("max", maximum)
+            }
+            "media" -> {
+                val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                val action = args.optString("action", "playPause")
+                val keyCode = when (action) {
+                    "play" -> KeyEvent.KEYCODE_MEDIA_PLAY
+                    "pause" -> KeyEvent.KEYCODE_MEDIA_PAUSE
+                    "playPause", "toggle" -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+                    "next" -> KeyEvent.KEYCODE_MEDIA_NEXT
+                    "previous", "prev" -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+                    "stop" -> KeyEvent.KEYCODE_MEDIA_STOP
+                    else -> throw IllegalArgumentException(
+                        "media action must be play, pause, playPause, next, previous, or stop"
+                    )
+                }
+                audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+                audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+                JSONObject().put("media", action)
             }
             "swipe" -> {
                 val done = requireService(service).swipe(

@@ -18,6 +18,7 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 
 /**
  * Pairing and control panel. The relay address and token are entered once;
@@ -93,6 +94,22 @@ class MainActivity : Activity() {
         }
         column.addView(autoStart)
 
+        column.addView(button("Discover relay on this network") {
+            Thread {
+                val found = RelayDiscovery.discover(this)
+                runOnUiThread {
+                    if (found != null) {
+                        hostField.setText(found.first)
+                        portField.setText(found.second.toString())
+                    } else {
+                        Toast.makeText(
+                            this, "No relay found. Is motomirrorctl companion serve running?",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }.start()
+        })
         column.addView(button("Save and connect") {
             save()
             startService()

@@ -23,5 +23,6 @@ class SettingsStore(context: Context) {
         get() = prefs.getBoolean("autoStart", true)
         set(value) { prefs.edit().putBoolean("autoStart", value).apply() }
 
-    fun isConfigured(): Boolean = relayHost.isNotEmpty() && token.isNotEmpty()
+    /// A token is enough to start: the relay host can be discovered over Bonjour.
+    fun isConfigured(): Boolean = token.isNotEmpty()
 }

@@ -185,9 +185,14 @@ motomirrorctl companion screenshot --out /tmp/phone.png
 ```
 
 The relay binds port 8765 and requires the pairing token. Keep it on the LAN or
-a Tailscale tailnet. See the README and
+a Tailscale tailnet. See [docs/REMOTE-ACCESS.md](REMOTE-ACCESS.md) for the
+Tailscale, FCM, battery and security notes, and
 [docs/RESEARCH-ANDROID-COMPUTER-USE.md](RESEARCH-ANDROID-COMPUTER-USE.md) for the
 design and prior art.
+
+The same relay is exposed as MCP tools: `companion_status`,
+`companion_snapshot`, `companion_tap`, `companion_text`, `companion_key`,
+`companion_screenshot`, `companion_notifications`.
 
 The packaged agent skill is
 [docs/skills/phone-use/SKILL.md](skills/phone-use/SKILL.md); install it with

@@ -60,6 +60,13 @@ actor AgentToolbox {
             AgentToolSpec(name: "ui_wait", description: "Wait until an element matching text/id/desc appears.", inputSchema: schema([("serial", serial), ("text", ["type": "string"]), ("id", ["type": "string"]), ("desc", ["type": "string"]), ("timeout", ["type": "number"])])),
             AgentToolSpec(name: "ui_navigate", description: "Press the system back, home, or recents navigation.", inputSchema: schema([("serial", serial), ("action", ["type": "string", "enum": ["back", "home", "recents"]])], required: ["action"])),
             AgentToolSpec(name: "notifications", description: "Read active notifications (package, title, text).", inputSchema: schema([("serial", serial), ("limit", ["type": "integer"])])),
+            AgentToolSpec(name: "companion_status", description: "Status of the companion relay and the phone connected to it.", inputSchema: schema([])),
+            AgentToolSpec(name: "companion_snapshot", description: "UI snapshot from the companion app (no adb, no wireless debugging).", inputSchema: schema([("maxNodes", ["type": "integer"])])),
+            AgentToolSpec(name: "companion_tap", description: "Tap through the companion app by index, selector, or coordinates.", inputSchema: schema([("index", ["type": "integer"]), ("text", ["type": "string"]), ("id", ["type": "string"]), ("desc", ["type": "string"]), ("x", ["type": "integer"]), ("y", ["type": "integer"])])),
+            AgentToolSpec(name: "companion_text", description: "Type unicode text through the companion app.", inputSchema: schema([("text", ["type": "string"])], required: ["text"])),
+            AgentToolSpec(name: "companion_key", description: "Global action through the companion app: back, home, recents, notifications, quickSettings, lock, screenshot.", inputSchema: schema([("action", ["type": "string"])], required: ["action"])),
+            AgentToolSpec(name: "companion_screenshot", description: "Screenshot through the companion app, returned as PNG.", inputSchema: schema([("path", ["type": "string"])])),
+            AgentToolSpec(name: "companion_notifications", description: "Notifications read by the companion app.", inputSchema: schema([])),
             AgentToolSpec(name: "input_text", description: "Type text into the focused field.", inputSchema: schema([("serial", serial), ("text", ["type": "string"])], required: ["text"])),
             AgentToolSpec(name: "input_key", description: "Send an Android key event name.", inputSchema: schema([("serial", serial), ("key", ["type": "string"])], required: ["key"])),
             AgentToolSpec(name: "swipe", description: "Swipe between two points.", inputSchema: schema([("serial", serial), ("x1", ["type": "integer"]), ("y1", ["type": "integer"]), ("x2", ["type": "integer"]), ("y2", ["type": "integer"]), ("durationMS", ["type": "integer"])], required: ["x1", "y1", "x2", "y2"])),
@@ -79,7 +86,11 @@ actor AgentToolbox {
 
     func call(_ name: String, arguments: [String: Any]) async throws -> AgentToolResult {
         do {
-            let serial = try await resolveSerial(arguments["serial"] as? String)
+            // Companion tools go through the relay, not adb, so they must work
+            // with no Android device attached at all.
+            let serial = name.hasPrefix("companion_")
+                ? ""
+                : try await resolveSerial(arguments["serial"] as? String)
             switch name {
             case "devices_list":
                 let devices = try await client.devices()
@@ -203,6 +214,53 @@ actor AgentToolbox {
                 return .init(text: try encode(try await actions.notifications(
                     serial: serial, limit: argumentInt("limit", arguments) ?? 50
                 )))
+            case "companion_status":
+                let reply = try await CompanionControlClient.status(config: companionConfig())
+                let data = try JSONSerialization.data(
+                    withJSONObject: reply, options: [.prettyPrinted, .sortedKeys]
+                )
+                return .init(text: String(decoding: data, as: UTF8.self))
+            case "companion_snapshot":
+                return .init(text: try await companion("snapshot", [
+                    "maxNodes": argumentInt("maxNodes", arguments) ?? 200
+                ]).text)
+            case "companion_tap":
+                var args: [String: Any] = [:]
+                for key in ["text", "id", "desc"] {
+                    if let value = arguments[key] as? String, !value.isEmpty { args[key] = value }
+                }
+                for key in ["index", "x", "y"] {
+                    if let value = argumentInt(key, arguments) { args[key] = value }
+                }
+                guard !args.isEmpty else {
+                    throw MotoMirrorError.invalidInput("Give index, x/y, or text/id/desc.")
+                }
+                return .init(text: try await companion("tap", args).text)
+            case "companion_text":
+                return .init(text: try await companion("type", [
+                    "text": try requiredString("text", arguments)
+                ]).text)
+            case "companion_key":
+                return .init(text: try await companion("key", [
+                    "action": try requiredString("action", arguments)
+                ]).text)
+            case "companion_screenshot":
+                let response = try await companion("screenshot", [:])
+                guard let base64 = response.imageBase64, let data = Data(base64Encoded: base64) else {
+                    throw MotoMirrorError.parseFailure(response.text)
+                }
+                let requested = (arguments["path"] as? String)?.trimmingCharacters(in: .whitespaces)
+                let path = requested?.isEmpty == false
+                    ? expandedPath(requested!)
+                    : "/tmp/motomirror-companion-\(Int(Date().timeIntervalSince1970)).png"
+                try ensureParent(path)
+                try data.write(to: URL(fileURLWithPath: path), options: .atomic)
+                return .init(
+                    text: "Screenshot: \(path) (\(data.count) bytes)",
+                    imageBase64: base64
+                )
+            case "companion_notifications":
+                return .init(text: try await companion("notifications", [:]).text)
             case "input_text":
                 try await actions.inputText(serial: serial, text: try requiredString("text", arguments))
                 return .init(text: "Typed text")
@@ -292,6 +350,24 @@ actor AgentToolbox {
         } catch {
             return .init(text: error.localizedDescription, isError: true)
         }
+    }
+
+    private func companionConfig() throws -> CompanionConfig {
+        guard let config = CompanionConfig.load() else {
+            throw MotoMirrorError.invalidInput(
+                "No companion relay is configured. Run motomirrorctl companion serve first."
+            )
+        }
+        return config
+    }
+
+    private func companion(_ command: String, _ arguments: [String: Any]) async throws -> CompanionResponse {
+        let config = try companionConfig()
+        let data = try JSONSerialization.data(withJSONObject: arguments, options: [.sortedKeys])
+        return try await CompanionControlClient.send(
+            CompanionCommand(cmd: command, argsJSON: String(decoding: data, as: UTF8.self)),
+            config: config
+        )
     }
 
     private func resolveSerial(_ requested: String?) async throws -> String {

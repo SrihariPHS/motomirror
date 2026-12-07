@@ -59,6 +59,23 @@ final class CompanionTests: XCTestCase {
         XCTAssertEqual(image.text, "screenshot 1080x2400 png")
     }
 
+    func testAuthProofIsHMACSHA256() {
+        // Expected digest computed independently: python3 -c 'import hmac,hashlib;
+        // print(hmac.new(b"token", b"srv:cli:phone", hashlib.sha256).hexdigest())'
+        XCTAssertEqual(
+            CompanionAuth.proof(token: "token", serverNonce: "srv", clientNonce: "cli", role: "phone"),
+            "c8a253dcdd4d67600cb582f2c1415e184bde1a59376c4db78eb1d0d95f606167"
+        )
+        XCTAssertNotEqual(
+            CompanionAuth.proof(token: "token", serverNonce: "srv", clientNonce: "cli", role: "control"),
+            CompanionAuth.proof(token: "token", serverNonce: "srv", clientNonce: "cli", role: "phone")
+        )
+        XCTAssertNotEqual(
+            CompanionAuth.proof(token: "other", serverNonce: "srv", clientNonce: "cli", role: "phone"),
+            CompanionAuth.proof(token: "token", serverNonce: "srv", clientNonce: "cli", role: "phone")
+        )
+    }
+
     func testConfigCodable() throws {
         let config = CompanionConfig(host: "192.168.4.63", port: 8765, token: "abc")
         let data = try JSONEncoder().encode(config)
