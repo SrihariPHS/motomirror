@@ -601,11 +601,16 @@ class RelayClient(
                 if (latestStatus.state == State.CONNECTED) {
                     // Screen-wake/Wi-Fi ramp also fires onAvailable with a
                     // fresh handle while traffic is flowing fine. Only tear
-                    // down if the socket stays silent for 10 s afterwards.
+                    // down if the socket stays silent well past the relay's
+                    // 60 s ping cadence (idle-healthy receives a line at
+                    // least every ~60 s; 10 s was shorter than that gap).
                     val seenAt = lastReadAtMs
                     Thread {
-                        try { Thread.sleep(10_000) } catch (_: InterruptedException) {}
-                        if (running && latestStatus.state == State.CONNECTED && lastReadAtMs == seenAt) {
+                        try { Thread.sleep(12_000) } catch (_: InterruptedException) {}
+                        val silentFor = System.currentTimeMillis() - lastReadAtMs
+                        if (running && latestStatus.state == State.CONNECTED &&
+                            lastReadAtMs == seenAt && silentFor > 65_000
+                        ) {
                             retryNow()
                         }
                     }.apply { isDaemon = true }.start()

@@ -425,12 +425,22 @@ public final class CompanionRelay {
         peers[ObjectIdentifier(peer)] = peer
         connection.stateUpdateHandler = { [weak self, weak peer] state in
             guard let self, let peer else { return }
-            if case .ready = state, restrictBind,
-               let endpoint = connection.currentPath?.localEndpoint,
-               !Self.isAllowedLocalEndpoint(endpoint) {
-                self.log("Refused connection arriving on non-private interface \(endpoint)")
-                self.close(peer)
-                return
+            if case .ready = state, restrictBind {
+                // Fail closed: no local endpoint at ready time = refuse
+                // (a tiny recheck covers path-population races).
+                let endpoint = connection.currentPath?.localEndpoint
+                if endpoint == nil || !Self.isAllowedLocalEndpoint(endpoint!) {
+                    self.queue.asyncAfter(deadline: .now() + 0.3) { [weak self, weak peer] in
+                        guard let self, let peer else { return }
+                        if let endpoint = peer.connection.currentPath?.localEndpoint,
+                           Self.isAllowedLocalEndpoint(endpoint) {
+                            return // path populated and allowed on recheck
+                        }
+                        self.log("Refused connection without a private local endpoint")
+                        self.close(peer)
+                    }
+                    return
+                }
             }
             if case .failed = state { self.close(peer) }
             if case .cancelled = state { self.close(peer) }
@@ -698,22 +708,42 @@ public final class CompanionRelay {
         guard let pairingCode, !pairingCode.isEmpty,
               let clientNonce = message["nonce"] as? String, !clientNonce.isEmpty
         else {
-            send(["type": "pairError", "error": "Pairing is not enabled on this relay."], to: peer)
-            close(peer)
+            sendThenClose(["type": "pairError", "error": "Pairing is not enabled on this relay."], to: peer)
             return
         }
         if let expiry = pairingExpiresAt, Date() > expiry {
-            send(["type": "pairError", "error": "Pairing code expired. Restart the relay for a new one."], to: peer)
-            close(peer)
+            sendThenClose(["type": "pairError", "error": "Pairing code expired. Restart the relay for a new one."], to: peer)
+            return
+        }
+        if let last = lastPairAttemptAt, Date().timeIntervalSince(last) < 1 {
+            send(["type": "pairError", "error": "Too many attempts; wait a moment."], to: peer)
+            return
+        }
+        // pairHello counts toward the same global budget: each call hands
+        // out an offline-verifiable proof sample and costs a PBKDF2.
+        lastPairAttemptAt = Date()
+        pairingAttemptsTotal += 1
+        if pairingAttemptsTotal > 10 {
+            self.pairingCode = nil
+            log("Pairing code invalidated after too many attempts")
+            sendThenClose(["type": "pairError", "error": "Pairing code invalidated after too many attempts."], to: peer)
             return
         }
         let serverNonce = CompanionJSON.token()
         peer.pairServerNonce = serverNonce
         peer.clientNonce = clientNonce
-        let derived = CompanionAuth.pairingDerivedKey(code: pairingCode, clientNonce: clientNonce, serverNonce: serverNonce)
-        let proofData = HMAC<SHA256>.authenticationCode(for: Data("pair-relay-proof".utf8), using: derived)
-        let proof = proofData.map { String(format: "%02x", $0) }.joined()
-        send(["type": "pairChallenge", "nonce": serverNonce, "proof": proof], to: peer)
+        // PBKDF2-200k off the serial queue so pairing attempts cannot stall
+        // command traffic for everyone else.
+        Task.detached { [weak self] in
+            let derived = CompanionAuth.pairingDerivedKey(
+                code: pairingCode, clientNonce: clientNonce, serverNonce: serverNonce
+            )
+            let proofData = HMAC<SHA256>.authenticationCode(for: Data("pair-relay-proof".utf8), using: derived)
+            let proof = proofData.map { String(format: "%02x", $0) }.joined()
+            self?.queue.async { [weak self] in
+                self?.send(["type": "pairChallenge", "nonce": serverNonce, "proof": proof], to: peer)
+            }
+        }
     }
 
     /// One short code pairs a phone without typing a host, port, or token.
@@ -732,21 +762,18 @@ public final class CompanionRelay {
             close(peer)
             return
         }
-        if let last = lastPairAttemptAt, Date().timeIntervalSince(last) < 1 {
-            send(["type": "pairError", "error": "Too many attempts; wait a moment."], to: peer)
-            return
-        }
-        lastPairAttemptAt = Date()
-        pairingAttemptsTotal += 1
+        // Rate limit + budget live in pairHello (one attempt = hello+pair);
+        // re-checking here would false-trigger against our own hello.
         peer.pairAttempts += 1
         func fail(_ text: String) {
-            send(["type": "pairError", "error": text], to: peer)
             if pairingAttemptsTotal >= 10 {
                 self.pairingCode = nil
                 log("Pairing code invalidated after too many attempts")
-                close(peer)
+                sendThenClose(["type": "pairError", "error": text], to: peer)
             } else if peer.pairAttempts >= 3 {
-                close(peer)
+                sendThenClose(["type": "pairError", "error": text], to: peer)
+            } else {
+                send(["type": "pairError", "error": text], to: peer)
             }
         }
         guard let serverNonce = peer.pairServerNonce, let clientNonce = peer.clientNonce,
@@ -1061,15 +1088,11 @@ public final class CompanionControlClient {
                         }
                         line = String(decoding: plain, as: UTF8.self)
                     } else {
-                        // Post-handshake traffic is encrypted only. Handshake
-                        // frames (challenge/welcome/error) arrive before the
-                        // key is installed; anything else plaintext after
-                        // that point is forged — drop the connection.
-                        let type = wrapper?["type"] as? String ?? ""
-                        if !["challenge", "welcome", "error"].contains(type) {
-                            finishLines()
-                            return
-                        }
+                        // Post-handshake traffic is encrypted only; the key
+                        // is installed after welcome, so any plaintext frame
+                        // from here on is forged — drop the connection.
+                        finishLines()
+                        return
                     }
                 }
                 if let waiter {

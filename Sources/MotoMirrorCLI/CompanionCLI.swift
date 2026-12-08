@@ -130,7 +130,10 @@ enum CompanionCLI {
                     + "(use --advertise tailscale)"
             )
         }
-        let config = CompanionConfig(host: chosen, port: port, token: token, phoneToken: phoneToken)
+        let config = CompanionConfig(
+            host: chosen, port: port, token: token, phoneToken: phoneToken,
+            phoneScopedIssued: existingConfig?.phoneScopedIssued
+        )
         try config.save()
 
         if options.flags.contains("json") {
@@ -265,13 +268,7 @@ enum CompanionCLI {
         }
         var phoneInfo: [String: Any] = [:]
         var relayRttMs: Double?
-        if let session = try? await CompanionControlClient.Session.connect(config: config) {
-            if let status = try? await session.status(),
-               let rtt = status["lastCommandRttMs"] as? Double {
-                relayRttMs = rtt
-            }
-            session.close()
-        }
+        var relayRttAgeS: Double?
         if let info = try? await CompanionControlClient.send(
             CompanionCommand(cmd: "deviceInfo"), config: config, timeout: 15
         ), info.ok {
@@ -290,9 +287,24 @@ enum CompanionCLI {
                 )
             }
         }
+        // Read relay RTT after the deviceInfo round-trip so the sample is
+        // fresh (stamped when the phone answered that command).
+        if let session = try? await CompanionControlClient.Session.connect(config: config) {
+            if let status = try? await session.status(),
+               let rtt = status["lastCommandRttMs"] as? Double {
+                relayRttMs = rtt
+                if let at = status["lastCommandRttAt"] as? Double {
+                    relayRttAgeS = max(0, Date().timeIntervalSince1970 * 1000 - at) / 1000
+                }
+            }
+            session.close()
+        }
         if options.flags.contains("json") {
             var payload: [String: Any] = ["connects": rows, "phone": phoneInfo]
-            if let relayRttMs { payload["relayCommandRttMs"] = relayRttMs }
+            if let relayRttMs {
+                payload["relayCommandRttMs"] = relayRttMs
+                if let relayRttAgeS { payload["relayCommandRttAgeS"] = relayRttAgeS }
+            }
             let data = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys])
             writeStandardOutput(String(decoding: data, as: UTF8.self))
         }
@@ -645,7 +657,12 @@ enum CompanionCLI {
         guard let token = options.string("token") ?? saved?.token else {
             throw CLIError.usage("No pairing token. Run companion serve first, or pass --token.")
         }
-        return CompanionConfig(host: host, port: port, token: token)
+        // Preserve scoped-credential state: saving a config built only
+        // from host/port/token must not clobber phoneToken/issued.
+        return CompanionConfig(
+            host: host, port: port, token: token,
+            phoneToken: saved?.phoneToken, phoneScopedIssued: saved?.phoneScopedIssued
+        )
     }
 
     /// Tailscale uses the 100.64.0.0/10 range for its addresses.
