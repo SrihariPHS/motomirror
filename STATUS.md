@@ -55,26 +55,37 @@ verification ran on the mini via `adb -s ZY22K8ZRM8` + the relay.
   `ping`, `wake`, `benchmark`; MCP `companion_unlock` (reason/timeout/
   grant), `companion_unlock_status`, `companion_act`. SKILL.md rewritten
   companion-first, installed at `~/.agents/skills/phone-use` on Air+mini.
-- Swift: build OK, 169 tests pass. Android: `assembleDebug` OK on mini.
+- Swift: build OK, 173 tests pass (incl. loopback relay integration tests:
+  mutual auth, encrypted round-trip, role-scoped tokens, pairing).
+  Android: `assembleDebug` OK on mini.
+- Security protocol (2026-12-08 hardening): mutual HMAC proofs (phone
+  refuses unproven relays), AES-256-GCM session encryption on every frame,
+  role-scoped phone credential (master token never leaves the Mac),
+  pairing codes expire in 5 min with global attempt budget, legacy
+  token-in-hello removed, consent prompt cannot be self-tapped by the
+  agent (input refused while awaiting), grant cap 30 min, tokens
+  Keystore-encrypted at rest, Mac secret files 0600/0700. Migration note:
+  a phone paired before scoping authenticates with the master token via
+  a documented fallback until re-paired (relay logs it).
 
 ## Measured latencies (2026-12-08, mini relay ↔ Moto G85)
 
 | Path | Number | How |
 | --- | --- | --- |
-| LAN | ping median **5.9 ms** (5 samples 5.2–8.6) | `companion ping` (incl. fresh auth/control conn per call) |
-| LAN | phone connect 33–122 ms, RTT 15–16 ms | `deviceInfo` / `benchmark` |
-| LAN | snapshot ~40 ms class | docs history + live smoke |
-| Tailscale | ICMP mini↔phone (direct): warm **5–27 ms**, avg 34.8 ms; first/colds ~**75–107 ms** (Wi-Fi radio wake) | `ping 100.87.254.97` + `tailscale ping` (direct via 192.168.4.83); companion still prefers LAN at home, TS is the anywhere path |
-| Tunnel | **not configured** | no hostname/cloudflared ingress for 8765 set up |
-| Push→connected | **515–1567 ms** relay-side (request→connected incl. OAuth mint); phone receipt→connected 192 ms; FCM transit ~289 ms | `companion wake` after `shutdown`; relay log `Push-to-connected` |
+| LAN | ping median **4.8–6.0 ms** (5 samples, one persistent control conn; excludes CLI process launch) | `companion ping` |
+| LAN | phone connect (`connectMs` = TCP + 2 handshake RTTs) **15–122 ms** warm→cold radio | `deviceInfo` / `benchmark` |
+| LAN | snapshot CLI end-to-end **25–45 ms** median (incl. process spawn + fresh control conn); transition screens +600 ms retry | timed CLI calls |
+| LAN | active command RTT: relay-measured `lastCommandRttMs` in `companion status` (fresh per command) | relay pending timestamps |
+| Tailscale | ICMP mini↔phone (direct): warm samples **5–27 ms**, mixed mean 34.8 ms incl. cold **75–107 ms** (Wi-Fi radio wake). App-level relay-over-TS RTT not yet isolated (phone prefers LAN at home) | `ping 100.87.254.97` + `tailscale ping` |
+| Tunnel | **not deployable** for raw-TCP protocol (needs phone-side tunnel client) | assessed, no hostname registered |
+| Push→connected | **397–1567 ms** relay-side (request→connected; incl. OAuth mint first use, cached after); phone receipt→connected ~46–192 ms same-clock. Cross-clock "FCM transit" figures are indicative only | relay log `Push-to-connected`; `deviceInfo.pushWakeMs` |
 
 ## Broken / missing / honest gaps
 
 - FCM delivery while the app sits idle in Android's **Restricted standby
   bucket** (bucket 5): GMS logs `result=CANCELLED`, wake dropped. Recent
   foreground use re-enables delivery (all successful cold wakes followed
-  recent use). Proper fix: user toggle **Settings → Apps → MotoMirror
-  Companion → Battery → Unrestricted** (adb `deviceidle whitelist` +
+  recent use). Proper fix: user toggle **Settings → Apps → PocketDeck → Battery → Unrestricted** (adb `deviceidle whitelist` +
   `am set-standby-bucket` do not lift it on this user build). Only
   remaining functional gap.
 - Full allow+authenticate success CLI result: DONE 2026-12-08 (clean
@@ -84,6 +95,10 @@ verification ran on the mini via `adb -s ZY22K8ZRM8` + the relay.
   deadlines race (mitigated with +2 s grace; cosmetic only).
 - `benchmark` lists every local relay address (relay binds all
   interfaces) — labels are per-address, phone path is the `phone` line.
+- Standby wording: **relay** standby is zero (parked service: no socket,
+  timer, wakelock, alarm). The system-bound accessibility/notification
+  services remain resident with no periodic work of their own — near-zero,
+  not literal app-wide zero. Docs now say exactly this.
 
 ## NEEDS USER
 

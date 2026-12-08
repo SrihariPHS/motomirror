@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//ED" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!--
+    PocketDeck relay launchd service (template).
+    Replace __TOKEN__ with the token from ~/.config/motomirror/companion.json
+    (generate one by running `motomirrorctl companion serve --json` once and
+    reading the saved config), and __HOST__ with the LAN IP the phone should
+    dial (or remove --host to let serve pick). Install:
+
+      sed -e s/__TOKEN__/<token>/ -e s/__HOST__/<lan-ip>/ \
+        scripts/com.srihari.motomirror-relay.plist \
+        > ~/Library/LaunchAgents/com.srihari.motomirror-relay.plist
+      launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.srihari.motomirror-relay.plist
+
+    Restart after updates: launchctl kickstart -k gui/$(id -u)/com.srihari.motomirror-relay
+    Logs: ~/Library/Logs/motomirror/relay.err.log
+  -->
+  <key>Label</key><string>com.srihari.motomirror-relay</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/srihari/.local/bin/motomirrorctl</string>
+    <string>companion</string>
+    <string>serve</string>
+    <string>--port</string><string>8765</string>
+    <string>--host</string><string>__HOST__</string>
+    <string>--token</string><string>__TOKEN__</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>/Users/srihari/Library/Logs/motomirror/relay.log</string>
+  <key>StandardErrorPath</key><string>/Users/srihari/Library/Logs/motomirror/relay.err.log</string>
+</dict>
+</plist>
