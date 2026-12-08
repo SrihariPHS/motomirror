@@ -111,6 +111,14 @@ Client config:
 From the command line, `motomirrorctl agent call ui_snapshot --args '{"serial":"192.168.4.83:41619"}' --json`
 is the same call without an MCP client.
 
+## Fast path
+
+When the companion app is running (`motomirrorctl companion status`), prefer it
+for repeated UI reads. On a Moto G85: `ui snapshot` over adb takes about 4 s
+(uiautomator dump), while `companion snapshot` takes about 40 ms through the
+accessibility service. Keep adb for installing APKs, pushing files, and logcat.
+The companion also works when the phone is away from the Mac, over Tailscale.
+
 ## When the phone is elsewhere
 
 Wireless debugging uses a random port and advertises over mDNS:

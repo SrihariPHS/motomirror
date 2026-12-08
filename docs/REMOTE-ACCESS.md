@@ -76,8 +76,17 @@ cellular, hotel Wi-Fi or NAT.
    motomirrorctl companion pair --host 100.125.122.90
    ```
 
-4. In the app, enter `100.125.122.90` as the relay host (Bonjour usually does
-   not cross the tailnet) and press **Save and connect**.
+4. In the app, enter the relay addresses (Bonjour usually does not cross the
+   tailnet). The host field takes a list, so the same phone keeps working at
+   home and away:
+
+   ```text
+   192.168.7.229,100.125.122.90
+   ```
+
+   The app tries each address in order, then falls back to Bonjour discovery,
+   so moving between Wi-Fi and cellular needs no edits. Press **Save and
+   connect**.
 5. Verify from anywhere: `motomirrorctl companion status`.
 
 Tailscale notes:

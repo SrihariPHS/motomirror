@@ -176,13 +176,21 @@ token-authenticated relay on the Mac, so it needs no inbound port and no
 Wireless debugging toggle.
 
 ```bash
-motomirrorctl companion serve        # start the relay, print address + token
+motomirrorctl companion serve        # start the relay, print address, token and pairing code
 motomirrorctl companion status
 motomirrorctl companion snapshot
 motomirrorctl companion tap --text Settings
 motomirrorctl companion text "hello"
-motomirrorctl companion screenshot --out /tmp/phone.png
+motomirrorctl companion screenshot --out /tmp/phone.jpg --format jpg --max 1600
+motomirrorctl companion unlock       # wakes the phone and shows the consent prompt
+motomirrorctl companion awake --seconds 600
+motomirrorctl companion release
 ```
+
+`unlock` never bypasses a secure lock: it brings up the system credential
+prompt so the user can consent, and the agent never sees the credential.
+Password fields are redacted from snapshots. The app has a consent switch for
+this, and the relay only accepts it when the switch is on.
 
 The relay binds port 8765 and requires the pairing token. Keep it on the LAN or
 a Tailscale tailnet. See [docs/REMOTE-ACCESS.md](REMOTE-ACCESS.md) for the
@@ -192,7 +200,8 @@ design and prior art.
 
 The same relay is exposed as MCP tools: `companion_status`,
 `companion_snapshot`, `companion_tap`, `companion_text`, `companion_key`,
-`companion_screenshot`, `companion_notifications`.
+`companion_screenshot`, `companion_notifications`, `companion_unlock` and
+`companion_keep_awake`.
 
 The packaged agent skill is
 [docs/skills/phone-use/SKILL.md](skills/phone-use/SKILL.md); install it with
