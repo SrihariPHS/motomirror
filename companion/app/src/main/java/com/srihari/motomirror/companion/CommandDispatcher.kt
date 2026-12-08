@@ -211,7 +211,7 @@ class CommandDispatcher(private val context: Context) {
                 if (!done) throw IllegalStateException("Unsupported or failed global action: $action")
                 JSONObject().put("action", action)
             }
-            "screenshot" -> screenshot()
+            "screenshot" -> screenshot(args)
             "notifications" -> JSONObject()
                 .put("notifications", PhoneNotificationListener.active())
             "clipboard" -> clipboard(args)
@@ -365,16 +365,32 @@ class CommandDispatcher(private val context: Context) {
             )
     }
 
-    private fun screenshot(): JSONObject {
-        val bitmap = requireService(PhoneAccessibilityService.instance).screenshot()
+    private fun screenshot(args: JSONObject): JSONObject {
+        val captured = requireService(PhoneAccessibilityService.instance).screenshot()
             ?: throw IllegalStateException("Screenshot is unavailable (API < 30, secure window, or rate limit).")
+        // Full-resolution PNGs take seconds to compress and ship; an agent
+        // rarely needs more than a readable 1600 px edge.
+        val maxDimension = args.optInt("max", 1600).coerceIn(320, 4000)
+        val format = args.optString("format", "jpg").lowercase()
+        val scale = minOf(1f, maxDimension.toFloat() / maxOf(captured.width, captured.height))
+        val bitmap = if (scale < 1f) {
+            Bitmap.createScaledBitmap(
+                captured,
+                (captured.width * scale).toInt().coerceAtLeast(1),
+                (captured.height * scale).toInt().coerceAtLeast(1),
+                true
+            ).also { captured.recycle() }
+        } else {
+            captured
+        }
         val stream = ByteArrayOutputStream()
-        bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
+        val encoding = if (format == "png") Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
+        bitmap.compress(encoding, if (format == "png") 100 else 85, stream)
         val bytes = stream.toByteArray()
         val payload = JSONObject()
             .put("width", bitmap.width)
             .put("height", bitmap.height)
-            .put("format", "png")
+            .put("format", if (format == "png") "png" else "jpg")
             .put("base64", Base64.encodeToString(bytes, Base64.NO_WRAP))
         bitmap.recycle()
         return payload

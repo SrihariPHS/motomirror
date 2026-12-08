@@ -235,7 +235,11 @@ class MainActivity : Activity() {
 
     private fun connectionCard(): View {
         val (card, content) = card("Relay")
-        hostField = textField(content, "Relay host", "192.168.1.20 or 100.x.y.z", InputType.TYPE_CLASS_TEXT)
+        hostField = textField(
+            content, "Relay host",
+            "192.168.1.20, 100.x.y.z (one or more, comma separated)",
+            InputType.TYPE_CLASS_TEXT
+        )
         portField = textField(content, "Relay port", "8765", InputType.TYPE_CLASS_NUMBER)
         tokenField = textField(content, "Pairing token", "token", InputType.TYPE_CLASS_TEXT)
         autoStartSwitch = SwitchMaterial(this).apply { text = "Reconnect after reboot" }

@@ -61,6 +61,7 @@ class RelayClient(
     private var retryRequested = false
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var discovered: Pair<String, Int>? = null
+    private var backoff = 1_000L
 
     fun start() {
         if (running) return
@@ -101,42 +102,64 @@ class RelayClient(
         var backoff = 1_000L
         while (running) {
             val token = settings.token
-            var host = settings.relayHost
-            var port = settings.relayPort
-            if (host.isEmpty() && token.isNotEmpty()) {
-                publish(State.CONNECTING, "Looking for a relay on this network")
-                val found = discovered ?: RelayDiscovery.discover(context)?.also { discovered = it }
-                if (found != null) {
-                    host = found.first
-                    port = found.second
-                }
-            }
-            if (host.isEmpty() || token.isEmpty()) {
+            if (token.isEmpty()) {
                 publish(State.NOT_CONFIGURED, "Enter the relay address and token, or pair with a code")
                 pause(3_000, State.NOT_CONFIGURED, "Enter the relay address and token")
                 continue
             }
-            val failure = try {
-                connectOnce(host, port, token)
-                backoff = 1_000L
-                null
-            } catch (error: Exception) {
-                error.message ?: error.javaClass.simpleName
-            } finally {
-                try {
-                    socket?.close()
-                } catch (_: Exception) {
-                }
-                socket = null
+            // Try every known address: LAN at home, Tailscale anywhere.
+            var candidates = candidateHosts()
+            if (candidates.isEmpty()) {
+                publish(State.CONNECTING, "Looking for a relay on this network")
+                val found = discovered ?: RelayDiscovery.discover(context)?.also { discovered = it }
+                if (found != null) candidates = listOf(found)
             }
-            if (failure != null) {
+            if (candidates.isEmpty()) {
+                publish(State.NOT_CONFIGURED, "Enter the relay address and token, or pair with a code")
+                pause(3_000, State.NOT_CONFIGURED, "Enter the relay address and token")
+                continue
+            }
+            var lastFailure: String? = null
+            for ((host, port) in candidates) {
+                if (!running) break
+                try {
+                    connectOnce(host, port, token)
+                    // Only returns when the service is stopping.
+                    backoff = 1_000L
+                    lastFailure = null
+                    break
+                } catch (error: Exception) {
+                    lastFailure = "${error.message ?: error.javaClass.simpleName} ($host:$port)"
+                } finally {
+                    try {
+                        socket?.close()
+                    } catch (_: Exception) {
+                    }
+                    socket = null
+                }
+            }
+            if (running && lastFailure != null) {
                 val seconds = (backoff / 1000).toInt()
-                publish(State.RETRYING, failure, seconds, host, port)
-                pause(backoff, State.RETRYING, failure, host, port)
+                publish(State.RETRYING, lastFailure, seconds)
+                pause(backoff, State.RETRYING, lastFailure)
                 backoff = (backoff * 2).coerceAtMost(120_000)
             }
         }
         if (generation == GENERATION.get()) latestStatus = Status(State.STOPPED)
+    }
+
+    /** Relay host may hold several addresses, separated by comma, semicolon or space. */
+    private fun candidateHosts(): List<Pair<String, Int>> {
+        val hosts = settings.relayHost
+            .split(',', ';', ' ')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        val list = hosts.map { it to settings.relayPort }.toMutableList()
+        val found = discovered
+        if (found != null && list.none { it.first == found.first && it.second == found.second }) {
+            list.add(found)
+        }
+        return list
     }
 
     private fun connectOnce(host: String, port: Int, token: String) {
@@ -167,6 +190,7 @@ class RelayClient(
         if (welcome.optString("type") != "welcome") {
             throw IOException(welcome.optString("error", "relay rejected this phone"))
         }
+        backoff = 1_000L
         publish(State.CONNECTED, "Connected", host = host, port = port)
         while (running) {
             val line = try {

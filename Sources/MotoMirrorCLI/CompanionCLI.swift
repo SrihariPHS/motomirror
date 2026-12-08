@@ -184,7 +184,7 @@ enum CompanionCLI {
             valueOptions: [
                 "host", "port", "token", "args", "timeout", "out", "max",
                 "x", "y", "index", "text", "id", "desc", "duration", "scale",
-                "package", "action", "level", "seconds"
+                "package", "action", "level", "seconds", "format", "quality"
             ],
             flagOptions: ["json"]
         )
@@ -257,6 +257,9 @@ enum CompanionCLI {
             args["timeout"] = try options.integer("timeout", default: 15)
         case "screenshot":
             command = "screenshot"
+            if let max = try options.optionalInteger("max") { args["max"] = max }
+            if let format = options.string("format") { args["format"] = format }
+            args["quality"] = try options.integer("quality", default: 70)
         case "notifications":
             command = "notifications"
         case "apps":
@@ -314,7 +317,10 @@ enum CompanionCLI {
             guard let base64 = response.imageBase64, let png = Data(base64Encoded: base64) else {
                 throw CLIError.failure(response.text)
             }
-            let path = expandedPath(options.string("out") ?? "/tmp/motomirror-companion.png")
+            let jpeg = ["jpeg", "jpg"].contains(options.string("format")?.lowercased() ?? "")
+            let path = expandedPath(
+                options.string("out") ?? "/tmp/motomirror-companion.\(jpeg ? "jpg" : "png")"
+            )
             try ensureParentDirectory(for: path)
             try png.write(to: URL(fileURLWithPath: path), options: .atomic)
             writeStandardOutput("Screenshot: \(path) (\(png.count) bytes)")
