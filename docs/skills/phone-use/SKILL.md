@@ -86,6 +86,7 @@ have not seen.
 | Notifications / clipboard / volume / media | `companion notifications\|clipboard\|volume get\|set --level N\|media …` |
 | Ping / benchmark | `companion ping` · `companion benchmark` |
 | Wake a sleeping phone | `companion wake` (FCM push; needs relay FCM key) |
+| Park (stop service) | `companion call shutdown` — phone goes idle; a later `wake` revives it (cold wake ≈0.5–1.6 s measured) |
 | Unlock (consent) | `companion unlock-request [REASON] [--timeout SECS] [--grant-minutes N]` |
 | Poll unlock state | `companion wait-unlock [--timeout SECS]` · `companion call unlockStatus` |
 | Keep screen on | `companion awake --seconds 600` · `companion release` |

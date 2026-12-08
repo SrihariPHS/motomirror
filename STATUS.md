@@ -11,10 +11,12 @@ verification ran on the mini via `adb -s ZY22K8ZRM8` + the relay.
   An emulator is also attached on the mini — always pass the serial.
 - Relay launchd `com.srihari.motomirror-relay` on mini running, TCP 8765,
   config `~/.config/motomirror/companion.json` ✓. Phone connected ✓.
-- Firebase files do **not** exist on either machine (searched both homes):
-  no `companion/app/google-services.json`, no
-  `~/.config/motomirror/fcm-service-account.json`. Project
-  `motomirror-companion` therefore unverified here — see NEEDS USER.
+- Firebase files did not exist initially. **Created 2026-12-08** on the
+  mini (user supervised): project `motomirror-companion`
+  (`adclauai@gmail.com`; the edu Workspace account is blocked from
+  Firebase), Android app `com.srihari.motomirror.companion` registered,
+  `google-services.json` in `companion/app/`, service-account key at
+  `~/.config/motomirror/fcm-service-account.json` (600). **FCM is LIVE.**
 - Tailscale on phone was off (no Android peer online in tailnet). **2026-12-08 later: user signed in on the phone; peer `oppo-a96` 100.87.254.97 now ACTIVE, direct peer-to-peer.**
 - Android build on mini needs official Gradle 8.10 at `~/gradle-8.10` +
   fresh `GRADLE_USER_HOME` (`~/.gradle` is TCC-blocked over SSH; brew
@@ -39,10 +41,11 @@ verification ran on the mini via `adb -s ZY22K8ZRM8` + the relay.
   jittered backoff, transport/connect/RTT in status+UI; stale-peer fast
   fail (send-error close). FCM wake implemented end-to-end (Android
   messaging service, relay token registry, Swift HTTP v1 sender, queued
-  offline unlock, push→connected metric both sides) but **inert until
-  Firebase files land** — verified clean errors: `wake`/`unlock-request`
-  while offline → "FCM wake is not configured on this relay...".
-  `wake` while connected → "phone already connected".
+  offline unlock, push→connected metric both sides). **LIVE since
+  2026-12-08**: cold wake after `shutdown` reconnects in 515–1567 ms
+  (relay log); queued offline unlock verified E2E (push → flush after
+  welcome → consent prompt → Deny → CLI `denied: ...`). Caveat: idle
+  delivery in Restricted standby bucket — see gaps.
 - **P3 speed/UX**: `e1..` element ids, batched `act` with change report
   (verified live), home screen: transport+latency, Tailscale open button,
   permission checklist (Accessibility/screen-capture/notifications/battery/
@@ -63,13 +66,17 @@ verification ran on the mini via `adb -s ZY22K8ZRM8` + the relay.
 | LAN | snapshot ~40 ms class | docs history + live smoke |
 | Tailscale | ICMP mini↔phone (direct): warm **5–27 ms**, avg 34.8 ms; first/colds ~**75–107 ms** (Wi-Fi radio wake) | `ping 100.87.254.97` + `tailscale ping` (direct via 192.168.4.83); companion still prefers LAN at home, TS is the anywhere path |
 | Tunnel | **not configured** | no hostname/cloudflared ingress for 8765 set up |
-| Push→connected | not measurable until FCM files exist | metric implemented both sides |
+| Push→connected | **515–1567 ms** relay-side (request→connected incl. OAuth mint); phone receipt→connected 192 ms; FCM transit ~289 ms | `companion wake` after `shutdown`; relay log `Push-to-connected` |
 
 ## Broken / missing / honest gaps
 
-- FCM live path needs the two Firebase files (NEEDS USER #1). Until then
-  wake-on-push is code-complete but inert; app falls back to persistent
-  connection (boot: short-lived only when a push token exists).
+- FCM delivery while the app sits idle in Android's **Restricted standby
+  bucket** (bucket 5): GMS logs `result=CANCELLED`, wake dropped. Recent
+  foreground use re-enables delivery (all successful cold wakes followed
+  recent use). Proper fix: user toggle **Settings → Apps → MotoMirror
+  Companion → Battery → Unrestricted** (adb `deviceidle whitelist` +
+  `am set-standby-bucket` do not lift it on this user build). Only
+  remaining functional gap.
 - Full allow+authenticate success CLI result: DONE 2026-12-08 (clean
   `unlocked:true` JSON, grant active).
 - Tailscale relay-over-TS app RTT pending a TS-only run (#3 follow-up); tunnel benchmark pending (#4).
@@ -80,16 +87,8 @@ verification ran on the mini via `adb -s ZY22K8ZRM8` + the relay.
 
 ## NEEDS USER
 
-1. **Firebase files** (blocks live FCM): `companion/app/google-services.json`
-   for project `motomirror-companion` (app id
-   `com.srihari.motomirror.companion`) + service-account key at
-   `~/.config/motomirror/fcm-service-account.json` **on the mini**.
-   Attempted 2026-12-08 via agent browser: no browser attached to this
-   session (Browse extension disconnected, in-app pane unattached), and
-   Google sign-in is the user's anyway. Fastest path: sign in at
-   console.firebase.google.com in any Chrome, add the Android app (or use
-   the existing project), download both files to the paths above — then
-   ping the agent to rebuild/reinstall/restart/wake-test.
+1. ~~Firebase files~~ DONE 2026-12-08 (project + Android app created on
+   mini Chrome via cu-core, both files in place, FCM live).
 2. ~~One finger unlock~~ DONE 2026-12-08: user tapped Allow +
    authenticated; CLI returned clean `unlocked:true, state:unlocked,
    detail:credential confirmed`, grant active.
@@ -103,8 +102,9 @@ verification ran on the mini via `adb -s ZY22K8ZRM8` + the relay.
    client on the phone). Tailscale direct already covers anywhere-access,
    so tunnel fallback is deferred unless a WS transport is built. No
    broken hostname was registered.
-5. ~~Motorola battery~~ DONE 2026-12-08: `dumpsys deviceidle whitelist`
-   now contains the companion (adb `deviceidle whitelist +pkg`).
+5. ~~Motorola battery whitelist~~ DONE 2026-12-08 (adb). Still wanted:
+   per-app **Battery → Unrestricted** toggle (Settings) to lift the
+   Restricted bucket so idle FCM delivery is reliable (see gaps).
 6. After any future APK install/force-stop: re-enable Accessibility
    (Android turns it off) — one tap in the companion app's checklist.
 
@@ -112,4 +112,7 @@ verification ran on the mini via `adb -s ZY22K8ZRM8` + the relay.
 
 - Step 0 audit → P1 unlock (2 blocking bugs found+fixed) → P3 parallel
   connect/RTT/eids/act/UI → P2 FCM code + offline queue → P4 skill/CLI/MCP.
-- Commits on `phone-use-companion`: b980c1b (P1+P3 core), then FCM+P4.
+- Commits on `phone-use-companion`: b980c1b (P1+P3 core), 1a3074d (FCM+P4),
+  c700ef7 + 2af6ded (status), then hardening batch (async-send crash
+  guard, network-callback guard, flush-after-welcome, delayed shutdown,
+  google-services.json in repo).

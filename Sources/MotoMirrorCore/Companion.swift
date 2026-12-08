@@ -477,16 +477,18 @@ public final class CompanionRelay {
                 self.wakeRequestedAt = nil
                 log("Push-to-connected: \(Int(lastWakeConnectMs! * 1000)) ms")
             }
-            if let queued = queuedUnlock {
-                queuedUnlock = nil
-                log("Forwarding queued unlock to reconnected phone")
-                send(queued.message, to: peer)
-            }
         } else {
             controls[ObjectIdentifier(peer)] = peer
             log("Control client connected")
         }
         send(["type": "welcome", "role": role], to: peer)
+        // Flush AFTER welcome: the phone expects welcome as its first line
+        // after auth, and a command arriving first breaks its handshake.
+        if role == "phone", let queued = queuedUnlock {
+            queuedUnlock = nil
+            log("Forwarding queued unlock to reconnected phone")
+            send(queued.message, to: peer)
+        }
     }
 
     /// One short code pairs a phone without typing a host, port, or token.

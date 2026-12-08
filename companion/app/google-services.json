@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "163157890124",
+    "project_id": "motomirror-companion",
+    "storage_bucket": "motomirror-companion.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:163157890124:android:be2e9fb9f7bd73301450e9",
+        "android_client_info": {
+          "package_name": "com.srihari.motomirror.companion"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBNQQrPLSmyXDMj2THSjGcEPWUuKi90BwU"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

@@ -283,6 +283,17 @@ class CommandDispatcher(private val context: Context) {
                 wakeLock = null
                 JSONObject().put("held", false)
             }
+            "shutdown", "park" -> {
+                // Park: stop the service so the phone goes fully idle. The
+                // process stays cached (not force-stopped), so a later FCM
+                // wake push can revive it — unlike a force-stop. Delayed so
+                // this result actually reaches the relay before teardown.
+                Thread {
+                    Thread.sleep(500)
+                    context.stopService(Intent(context, CompanionService::class.java))
+                }.apply { isDaemon = true }.start()
+                JSONObject().put("stopping", true)
+            }
             "ping" -> JSONObject().put("pong", System.currentTimeMillis())
             else -> throw IllegalArgumentException("Unknown command: $command")
         }

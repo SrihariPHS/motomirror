@@ -326,6 +326,12 @@ class RelayClient(
         publish(State.CONNECTED, "Connected", host = liveHost, port = livePort)
         val reader = connection.reader
         val writer = connection.writer
+        // Re-register the push token on every connect: onNewToken may have
+        // fired while offline, and hello alone would miss the rotation.
+        val pushToken = settings.pushToken
+        if (pushToken.isNotEmpty()) {
+            send(writer, JSONObject().put("type", "pushToken").put("token", pushToken))
+        }
         while (running) {
             val line = try {
                 reader.readLine()
@@ -340,7 +346,12 @@ class RelayClient(
                 // Replies carry command ids, so out-of-order is fine; the
                 // dispatcher still serializes actual execution.
                 "command" -> commandExecutor.execute {
-                    if (running) send(writer, dispatcher.handle(message))
+                    // Never let a dying socket kill the process: an uncaught
+                    // throw here is a FATAL EXCEPTION on Android.
+                    try {
+                        if (running) send(writer, dispatcher.handle(message))
+                    } catch (_: Throwable) {
+                    }
                 }
                 "ping" -> {
                     val pong = JSONObject().put("type", "pong")
@@ -392,10 +403,15 @@ class RelayClient(
     }
 
     private fun send(writer: BufferedWriter, message: JSONObject) {
-        synchronized(writer) {
-            writer.write(message.toString())
-            writer.write("\n")
-            writer.flush()
+        try {
+            synchronized(writer) {
+                writer.write(message.toString())
+                writer.write("\n")
+                writer.flush()
+            }
+        } catch (_: Exception) {
+            // Socket is dying; the read loop will notice and reconnect.
+            // Swallow here so async command threads never crash the process.
         }
     }
 
@@ -451,7 +467,10 @@ class RelayClient(
             ?: return
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                retryNow()
+                // The initial callback for an already-available network must
+                // not kill a healthy connection (it would strand any
+                // long-running command such as an unlock wait).
+                if (latestStatus.state != State.CONNECTED) retryNow()
             }
 
             override fun onLost(network: Network) {
