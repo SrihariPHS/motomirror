@@ -41,8 +41,10 @@ public enum CompanionJSON {
     }
 }
 
-/// Challenge-response authentication. The pairing token is never sent over
-/// the wire; both sides prove they know it by answering a fresh nonce.
+/// Mutual challenge-response authentication. Tokens never cross the wire:
+/// the client proves knowledge in `auth`, the relay proves knowledge in the
+/// `challenge` itself, and all post-handshake traffic is AES-GCM encrypted
+/// under a session key derived from the handshake transcript.
 public enum CompanionAuth {
     public static func proof(
         token: String, serverNonce: String, clientNonce: String, role: String
@@ -52,6 +54,48 @@ public enum CompanionAuth {
         return HMAC<SHA256>.authenticationCode(for: message, using: key)
             .map { String(format: "%02x", $0) }
             .joined()
+    }
+
+    /// Relay-side proof sent inside `challenge` (bound to both nonces).
+    public static func serverProof(
+        token: String, clientNonce: String, serverNonce: String
+    ) -> String {
+        let key = SymmetricKey(data: Data(token.utf8))
+        let message = Data("\(clientNonce):server:\(serverNonce)".utf8)
+        return HMAC<SHA256>.authenticationCode(for: message, using: key)
+            .map { String(format: "%02x", $0) }
+            .joined()
+    }
+
+    /// Raw 32-byte session key for AES-256-GCM frame encryption.
+    public static func sessionKey(
+        token: String, serverNonce: String, clientNonce: String
+    ) -> SymmetricKey {
+        let key = SymmetricKey(data: Data(token.utf8))
+        let message = Data("session:\(serverNonce):\(clientNonce)".utf8)
+        return SymmetricKey(data: Data(HMAC<SHA256>.authenticationCode(for: message, using: key)))
+    }
+
+    /// Encrypts one JSON line; returns base64(nonce || ciphertext+tag).
+    public static func seal(_ data: Data, key: SymmetricKey) throws -> String {
+        let sealed = try AES.GCM.seal(data, using: key)
+        var combined = Data(sealed.nonce)
+        combined.append(sealed.ciphertext)
+        combined.append(sealed.tag)
+        return combined.base64EncodedString()
+    }
+
+    /// Decrypts a base64(nonce || ciphertext+tag) payload.
+    public static func open(_ encoded: String, key: SymmetricKey) throws -> Data {
+        guard let combined = Data(base64Encoded: encoded), combined.count > 28 else {
+            throw MotoMirrorError.parseFailure("Encrypted frame too short.")
+        }
+        let nonce = try AES.GCM.Nonce(data: combined.prefix(12))
+        let rest = combined.dropFirst(12)
+        let sealed = try AES.GCM.SealedBox(
+            nonce: nonce, ciphertext: rest.dropLast(16), tag: rest.suffix(16)
+        )
+        return try AES.GCM.open(sealed, using: key)
     }
 }
 
@@ -115,7 +159,8 @@ public struct CompanionResponse: Sendable {
             text = "\(result)"
         }
         if image != nil, let width = result["width"], let height = result["height"] {
-            text = "screenshot \(width)x\(height) png"
+            let format = result["format"] as? String ?? "jpg"
+            text = "screenshot \(width)x\(height) \(format)"
         }
         return CompanionResponse(ok: ok, text: text, imageBase64: image, raw: object)
     }
@@ -127,11 +172,21 @@ public struct CompanionConfig: Codable, Equatable, Sendable {
     public var host: String
     public var port: Int
     public var token: String
+    /// Phone-scoped credential (minted at pairing). Compromise of the phone
+    /// token does not yield control-client access. Nil on old configs;
+    /// `serve` generates and persists one.
+    public var phoneToken: String?
 
-    public init(host: String, port: Int = 8765, token: String) {
+    public init(host: String, port: Int = 8765, token: String, phoneToken: String? = nil) {
         self.host = host
         self.port = port
         self.token = token
+        self.phoneToken = phoneToken
+    }
+
+    /// Token accepted for a role ("phone" uses the scoped credential).
+    public func token(forRole role: String) -> String {
+        role == "phone" ? (phoneToken ?? token) : token
     }
 
     public static var fileURL: URL {
@@ -146,12 +201,16 @@ public struct CompanionConfig: Codable, Equatable, Sendable {
 
     public func save() throws {
         let url = CompanionConfig.fileURL
+        let directory = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(
-            at: url.deletingLastPathComponent(), withIntermediateDirectories: true
+            at: directory, withIntermediateDirectories: true
         )
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(self).write(to: url, options: .atomic)
+        let data = try encoder.encode(self)
+        try data.write(to: url, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 }
 
@@ -172,6 +231,8 @@ public final class CompanionRelay {
         var clientNonce: String?
         var serverNonce: String?
         var pushToken: String?
+        var sessionKey: SymmetricKey?
+        var sessionToken: String?
         var pairAttempts = 0
         var lastSeen = Date()
 
@@ -192,7 +253,13 @@ public final class CompanionRelay {
 
     private let port: UInt16
     private let token: String
+    private let phoneToken: String
     private var pairingCode: String?
+    private var pairingExpiresAt: Date?
+    private var pairingAttemptsTotal = 0
+    private var lastPairAttemptAt: Date?
+    private var lastCommandRttMs: TimeInterval?
+    private var lastCommandRttAt: Date?
     private let log: Log
     private let wakePhone: WakeHandler?
     private let pushTokenURL: URL
@@ -201,9 +268,18 @@ public final class CompanionRelay {
     private var listener: NWListener?
     private var heartbeat: DispatchSourceTimer?
     private var peers: [ObjectIdentifier: Peer] = [:]
+    private struct PendingCommand {
+        let control: Peer
+        let sentAt: Date
+    }
+
     private var phone: Peer?
     private var controls: [ObjectIdentifier: Peer] = [:]
-    private var pending: [String: Peer] = [:]
+    private var pending: [String: PendingCommand] = [:]
+
+    private func token(forRole role: String) -> String {
+        role == "phone" ? phoneToken : token
+    }
     private var pushToken: String?
     private var wakeRequestedAt: Date?
     private var lastWakeConnectMs: TimeInterval?
@@ -212,15 +288,17 @@ public final class CompanionRelay {
     public init(
         port: UInt16,
         token: String,
+        phoneToken: String? = nil,
         pairingCode: String? = nil,
         wakePhone: WakeHandler? = nil,
         pushTokenURL: URL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".config/motomirror/fcm-token.txt"),
-        wakeGrace: TimeInterval = 45,
+        wakeGrace: TimeInterval = 100,
         log: @escaping Log = { _ in }
     ) {
         self.port = port
         self.token = token
+        self.phoneToken = phoneToken ?? token
         self.pairingCode = pairingCode
         self.wakePhone = wakePhone
         self.pushTokenURL = pushTokenURL
@@ -233,6 +311,9 @@ public final class CompanionRelay {
     }
 
     public func start() throws {
+        if pairingCode != nil {
+            pairingExpiresAt = Date().addingTimeInterval(300) // 5-minute pairing window
+        }
         if let saved = try? String(contentsOf: pushTokenURL, encoding: .utf8) {
             let token = saved.trimmingCharacters(in: .whitespacesAndNewlines)
             if !token.isEmpty { pushToken = token }
@@ -333,7 +414,19 @@ public final class CompanionRelay {
             peer.buffer.removeSubrange(peer.buffer.startIndex...newline)
             guard !line.isEmpty else { continue }
             do {
-                let message = try CompanionJSON.object(from: Data(line))
+                var message = try CompanionJSON.object(from: Data(line))
+                if let key = peer.sessionKey {
+                    // Post-handshake traffic must be encrypted frames.
+                    guard message["type"] as? String == "enc",
+                          let data = message["data"] as? String,
+                          let plain = try? CompanionAuth.open(data, key: key),
+                          let inner = try? CompanionJSON.object(from: plain)
+                    else {
+                        close(peer)
+                        return
+                    }
+                    message = inner
+                }
                 handle(message, from: peer)
             } catch {
                 send(["type": "error", "error": "Malformed message"], to: peer)
@@ -364,8 +457,10 @@ public final class CompanionRelay {
             switch type {
             case "result":
                 let id = message["id"] as? String ?? ""
-                if let control = pending.removeValue(forKey: id) {
-                    send(message, to: control)
+                if let entry = pending.removeValue(forKey: id) {
+                    lastCommandRttMs = Date().timeIntervalSince(entry.sentAt)
+                    lastCommandRttAt = Date()
+                    send(message, to: entry.control)
                 }
             case "pushToken":
                 if let token = message["token"] as? String, !token.isEmpty {
@@ -399,7 +494,8 @@ public final class CompanionRelay {
                     return
                 }
                 if let id = message["id"] as? String {
-                    pending[id] = peer
+                    pending[id] = PendingCommand(control: peer, sentAt: Date())
+                    schedulePendingDeadline(id: id, message: message)
                 }
                 send(message, to: phone)
             case "wake":
@@ -413,6 +509,10 @@ public final class CompanionRelay {
                 ]
                 if let device = phone?.device { reply["device"] = device }
                 if let lastWakeConnectMs { reply["lastWakeConnectMs"] = lastWakeConnectMs * 1000 }
+                if let lastCommandRttMs {
+                    reply["lastCommandRttMs"] = lastCommandRttMs * 1000
+                    if let lastCommandRttAt { reply["lastCommandRttAt"] = lastCommandRttAt.timeIntervalSince1970 * 1000 }
+                }
                 send(reply, to: peer)
             case "ping":
                 send(["type": "pong"], to: peer)
@@ -430,11 +530,8 @@ public final class CompanionRelay {
         if let token = message["pushToken"] as? String, !token.isEmpty {
             peer.pushToken = token
         }
-        // Legacy clients send the token itself; new ones answer a challenge.
-        if let supplied = message["token"] as? String {
-            guard CompanionJSON.secureEquals(supplied, token) else { return reject(peer) }
-            return complete(peer, role: role, device: device)
-        }
+        // No legacy token-in-hello path: everyone answers the challenge,
+        // and the relay proves itself in the challenge (mutual auth).
         guard let clientNonce = message["nonce"] as? String, !clientNonce.isEmpty else {
             return reject(peer)
         }
@@ -443,7 +540,17 @@ public final class CompanionRelay {
         peer.pendingDevice = device
         peer.clientNonce = clientNonce
         peer.serverNonce = serverNonce
-        send(["type": "challenge", "nonce": serverNonce], to: peer)
+        var challenge: [String: Any] = [
+            "type": "challenge", "nonce": serverNonce,
+            "proof": CompanionAuth.serverProof(token: token(forRole: role), clientNonce: clientNonce, serverNonce: serverNonce)
+        ]
+        if role == "phone", phoneToken != token {
+            // Migration: a pre-scoping phone proves with the master token.
+            challenge["proofLegacy"] = CompanionAuth.serverProof(
+                token: token, clientNonce: clientNonce, serverNonce: serverNonce
+            )
+        }
+        send(challenge, to: peer)
     }
 
     private func authenticate(_ message: [String: Any], from peer: Peer) {
@@ -452,15 +559,35 @@ public final class CompanionRelay {
               let role = peer.pendingRole,
               let proof = message["proof"] as? String
         else { return reject(peer) }
-        let expected = CompanionAuth.proof(
-            token: token, serverNonce: serverNonce, clientNonce: clientNonce, role: role
+        let primary = CompanionAuth.proof(
+            token: token(forRole: role), serverNonce: serverNonce, clientNonce: clientNonce, role: role
         )
-        guard CompanionJSON.secureEquals(proof, expected) else { return reject(peer) }
+        if CompanionJSON.secureEquals(proof, primary) {
+            peer.sessionToken = token(forRole: role)
+        } else if role == "phone", phoneToken != token,
+                  CompanionJSON.secureEquals(
+                    proof,
+                    CompanionAuth.proof(token: token, serverNonce: serverNonce, clientNonce: clientNonce, role: role)
+                  ) {
+            // Migration fallback (pre-scoping paired phone). Retire by
+            // re-pairing the phone so it holds the scoped credential.
+            peer.sessionToken = token
+            log("Phone authenticated with migrated master token (re-pair to scope it)")
+        } else {
+            return reject(peer)
+        }
         complete(peer, role: role, device: peer.pendingDevice)
     }
 
     private func complete(_ peer: Peer, role: String, device: [String: Any]?) {
         peer.role = role
+        let sessionKey: SymmetricKey? = {
+            guard let serverNonce = peer.serverNonce, let clientNonce = peer.clientNonce else { return nil }
+            return CompanionAuth.sessionKey(
+                token: peer.sessionToken ?? token(forRole: role),
+                serverNonce: serverNonce, clientNonce: clientNonce
+            )
+        }()
         peer.serverNonce = nil
         peer.clientNonce = nil
         if role == "phone" {
@@ -482,10 +609,14 @@ public final class CompanionRelay {
             log("Control client connected")
         }
         send(["type": "welcome", "role": role], to: peer)
+        // From here on everything is encrypted under the session key.
+        peer.sessionKey = sessionKey
         // Flush AFTER welcome: the phone expects welcome as its first line
         // after auth, and a command arriving first breaks its handshake.
         if role == "phone", let queued = queuedUnlock {
             queuedUnlock = nil
+            pending[queued.id] = PendingCommand(control: queued.control, sentAt: Date())
+            schedulePendingDeadline(id: queued.id, message: queued.message)
             log("Forwarding queued unlock to reconnected phone")
             send(queued.message, to: peer)
         }
@@ -499,16 +630,35 @@ public final class CompanionRelay {
             close(peer)
             return
         }
+        if let expiry = pairingExpiresAt, Date() > expiry {
+            self.pairingCode = nil
+            send(["type": "pairError", "error": "Pairing code expired. Restart the relay for a new one."], to: peer)
+            close(peer)
+            return
+        }
+        if let last = lastPairAttemptAt, Date().timeIntervalSince(last) < 1 {
+            send(["type": "pairError", "error": "Too many attempts; wait a moment."], to: peer)
+            return
+        }
+        lastPairAttemptAt = Date()
+        pairingAttemptsTotal += 1
         peer.pairAttempts += 1
         let supplied = message["code"] as? String ?? ""
         guard CompanionJSON.secureEquals(supplied, pairingCode) else {
             send(["type": "pairError", "error": "Wrong pairing code."], to: peer)
-            if peer.pairAttempts >= 3 { close(peer) }
+            if pairingAttemptsTotal >= 10 {
+                self.pairingCode = nil
+                log("Pairing code invalidated after too many attempts")
+                close(peer)
+            } else if peer.pairAttempts >= 3 {
+                close(peer)
+            }
             return
         }
         log("Paired a phone with the pairing code")
         self.pairingCode = nil  // one-time code
-        send(["type": "paired", "token": token], to: peer)
+        // Hand out the phone-scoped credential, never the master token.
+        send(["type": "paired", "token": phoneToken], to: peer)
     }
 
     private func reject(_ peer: Peer) {
@@ -535,10 +685,11 @@ public final class CompanionRelay {
 
     private func storePushToken(_ token: String) {
         pushToken = token
-        try? FileManager.default.createDirectory(
-            at: pushTokenURL.deletingLastPathComponent(), withIntermediateDirectories: true
-        )
+        let directory = pushTokenURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
         try? Data(token.utf8).write(to: pushTokenURL, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: pushTokenURL.path)
     }
 
     private func sendWakeNow() {
@@ -593,7 +744,7 @@ public final class CompanionRelay {
     private func queueUnlock(_ message: [String: Any], control: Peer) {
         let id = message["id"] as? String ?? UUID().uuidString.lowercased()
         queuedUnlock = QueuedUnlock(message: message, control: control, id: id)
-        pending[id] = control
+        pending[id] = PendingCommand(control: control, sentAt: Date())
         log("Phone offline; waking by push and queueing unlock")
         sendWakeNow()
         let grace = wakeGrace
@@ -614,8 +765,49 @@ public final class CompanionRelay {
         ], to: queued.control)
     }
 
+    /// Per-command deadline budget (seconds) before the relay gives up
+    /// waiting for the phone and answers the control client with a timeout.
+    private func pendingTimeout(for message: [String: Any]) -> TimeInterval {
+        switch message["cmd"] as? String ?? "" {
+        case "unlock", "unlockRequest":
+            return 660
+        case "act":
+            return 150
+        case "wait":
+            let args = message["args"] as? [String: Any]
+            let requested = (args?["timeout"] as? NSNumber)?.doubleValue ?? 15
+            return requested + 20
+        default:
+            return 35
+        }
+    }
+
+    private func schedulePendingDeadline(id: String, message: [String: Any]) {
+        let budget = pendingTimeout(for: message)
+        let cmd = message["cmd"] as? String ?? "command"
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(budget * 1_000_000_000))
+            self?.queue.async { self?.expirePending(id: id, cmd: cmd, budget: budget) }
+        }
+    }
+
+    private func expirePending(id: String, cmd: String, budget: TimeInterval) {
+        guard let entry = pending.removeValue(forKey: id) else { return }
+        send([
+            "type": "result", "id": id, "ok": false,
+            "error": "timeout: phone did not answer \(cmd) within \(Int(budget))s."
+        ], to: entry.control)
+    }
+
     private func send(_ object: [String: Any], to peer: Peer) {
-        guard let data = try? CompanionJSON.line(object) else { return }
+        var outgoing = object
+        if let key = peer.sessionKey, object["type"] as? String != "enc" {
+            guard let plain = try? JSONSerialization.data(withJSONObject: object),
+                  let sealed = try? CompanionAuth.seal(plain, key: key)
+            else { return }
+            outgoing = ["type": "enc", "data": sealed]
+        }
+        guard let data = try? CompanionJSON.line(outgoing) else { return }
         // A failed send to the phone means the peer is gone even if the
         // socket has not noticed yet: drop it so pending commands fail
         // fast instead of hanging until heartbeat staleness (90 s).
@@ -629,14 +821,19 @@ public final class CompanionRelay {
         if phone === peer {
             phone = nil
             log("Phone disconnected")
-            for (id, control) in pending {
+            let stranded = pending
+            pending.removeAll()
+            for (id, entry) in stranded {
                 send(
                     ["type": "result", "id": id, "ok": false, "error": "Phone disconnected."],
-                    to: control
+                    to: entry.control
                 )
             }
-            pending.removeAll()
         }
+        // Drop this control peer's outstanding commands so they cannot
+        // linger (or be answered to a dead socket) forever.
+        let mine = pending.filter { $0.value.control === peer }
+        for id in mine.keys { pending.removeValue(forKey: id) }
         controls.removeValue(forKey: ObjectIdentifier(peer))
         peers.removeValue(forKey: ObjectIdentifier(peer))
         peer.connection.cancel()
@@ -660,13 +857,14 @@ public final class CompanionControlClient {
         }
     }
 
-    private final class LineConnection: @unchecked Sendable {
+    final class LineConnection: @unchecked Sendable {
         let connection: NWConnection
         let queue = DispatchQueue(label: "motomirror.companion.control")
         var buffer = Data()
         var lines: [String] = []
         var waiter: CheckedContinuation<String?, Never>?
         var closed = false
+        var sessionKey: SymmetricKey?
 
         init(host: String, port: UInt16) {
             connection = NWConnection(
@@ -725,8 +923,19 @@ public final class CompanionControlClient {
 
         private func drain() {
             while let newline = buffer.firstIndex(of: 0x0A) {
-                let line = String(decoding: buffer[buffer.startIndex..<newline], as: UTF8.self)
+                var line = String(decoding: buffer[buffer.startIndex..<newline], as: UTF8.self)
                 buffer.removeSubrange(buffer.startIndex...newline)
+                if let sessionKey,
+                   let wrapper = try? CompanionJSON.object(from: Data(line.utf8)),
+                   wrapper["type"] as? String == "enc" {
+                    guard let data = wrapper["data"] as? String,
+                          let plain = try? CompanionAuth.open(data, key: sessionKey)
+                    else {
+                        finishLines()
+                        return
+                    }
+                    line = String(decoding: plain, as: UTF8.self)
+                }
                 if let waiter {
                     self.waiter = nil
                     waiter.resume(returning: line)
@@ -745,19 +954,38 @@ public final class CompanionControlClient {
         }
 
         func send(_ object: [String: Any]) throws {
-            let data = try CompanionJSON.line(object)
+            var outgoing = object
+            if let sessionKey, object["type"] as? String != "enc" {
+                let plain = try JSONSerialization.data(withJSONObject: object)
+                outgoing = ["type": "enc", "data": try CompanionAuth.seal(plain, key: sessionKey)]
+            }
+            let data = try CompanionJSON.line(outgoing)
             connection.send(content: data, completion: .contentProcessed { _ in })
         }
 
         func nextLine(timeout: TimeInterval = 15) async -> String? {
-            if !lines.isEmpty { return lines.removeFirst() }
-            if closed { return nil }
-            return await withCheckedContinuation { continuation in
-                waiter = continuation
-                queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
-                    guard let self, let waiter = self.waiter else { return }
-                    self.waiter = nil
-                    waiter.resume(returning: nil)
+            // All buffer/waiter state is confined to the connection queue;
+            // hop there instead of racing the receive callback.
+            return await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
+                queue.async { [weak self] in
+                    guard let self else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    if !self.lines.isEmpty {
+                        continuation.resume(returning: self.lines.removeFirst())
+                        return
+                    }
+                    if self.closed {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    self.waiter = continuation
+                    self.queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
+                        guard let self, let waiter = self.waiter else { return }
+                        self.waiter = nil
+                        waiter.resume(returning: nil)
+                    }
                 }
             }
         }
@@ -781,6 +1009,18 @@ public final class CompanionControlClient {
         else {
             throw MotoMirrorError.invalidInput("The relay rejected this control connection.")
         }
+        // Mutual auth: the relay must prove knowledge of the token first.
+        let expectedServerProof = CompanionAuth.serverProof(
+            token: config.token, clientNonce: clientNonce, serverNonce: serverNonce
+        )
+        guard let relayProof = challenge["proof"] as? String,
+              CompanionJSON.secureEquals(relayProof, expectedServerProof)
+        else {
+            throw MotoMirrorError.invalidInput(
+                "Relay authentication failed: the relay did not prove knowledge of the token. " +
+                "Refusing to send credentials to an unverified endpoint."
+            )
+        }
         try connection.send([
             "type": "auth",
             "proof": CompanionAuth.proof(
@@ -795,6 +1035,62 @@ public final class CompanionControlClient {
               object["type"] as? String == "welcome"
         else {
             throw MotoMirrorError.invalidInput("The relay rejected this control connection.")
+        }
+        connection.sessionKey = CompanionAuth.sessionKey(
+            token: config.token, serverNonce: serverNonce, clientNonce: clientNonce
+        )
+    }
+
+    /// A persistent authenticated (and encrypted) control connection.
+    /// Reused by ping/wait-unlock/MCP so loops don't pay a fresh
+    /// TCP+auth handshake per call.
+    public final class Session: @unchecked Sendable {
+        private let connection: LineConnection
+        private let config: CompanionConfig
+
+        private init(connection: LineConnection, config: CompanionConfig) {
+            self.connection = connection
+            self.config = config
+        }
+
+        public static func connect(config: CompanionConfig) async throws -> Session {
+            let connection = LineConnection(host: config.host, port: UInt16(config.port))
+            try await connection.connect()
+            do {
+                try await authenticate(connection, config: config)
+            } catch {
+                connection.close()
+                throw error
+            }
+            return Session(connection: connection, config: config)
+        }
+
+        public func close() {
+            connection.close()
+        }
+
+        public func send(_ command: CompanionCommand, timeout: TimeInterval = 30) async throws -> CompanionResponse {
+            try connection.send(command.message)
+            let deadline = Date().addingTimeInterval(timeout)
+            while Date() < deadline {
+                guard let line = await connection.nextLine(timeout: max(1, deadline.timeIntervalSinceNow)),
+                      let reply = try? CompanionJSON.object(from: Data(line.utf8))
+                else { break }
+                if reply["id"] as? String == command.id {
+                    return CompanionResponse.from(reply)
+                }
+            }
+            throw MotoMirrorError.timeout(executable: "companion \(command.cmd)")
+        }
+
+        public func status() async throws -> [String: Any] {
+            try connection.send(["type": "status"])
+            guard let line = await connection.nextLine(),
+                  let reply = try? CompanionJSON.object(from: Data(line.utf8))
+            else {
+                throw MotoMirrorError.timeout(executable: "relay status")
+            }
+            return reply
         }
     }
 

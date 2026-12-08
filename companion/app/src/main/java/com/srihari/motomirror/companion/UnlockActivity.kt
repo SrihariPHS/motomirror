@@ -61,7 +61,7 @@ class UnlockActivity : Activity() {
         consent = ConsentStore(this)
 
         val reason = intent.getStringExtra(EXTRA_REASON) ?: "PocketDeck agent"
-        val grantMinutes = intent.getIntExtra(EXTRA_GRANT_MINUTES, 30).coerceIn(1, 24 * 60)
+        val grantMinutes = intent.getIntExtra(EXTRA_GRANT_MINUTES, 30).coerceIn(1, 30)
         val timeoutSeconds = intent.getIntExtra(EXTRA_TIMEOUT_SECONDS, 120).coerceIn(10, 600)
         val consentAlreadyGranted = intent.getBooleanExtra(EXTRA_CONSENT_GRANTED, false)
 
@@ -237,6 +237,7 @@ class UnlockActivity : Activity() {
         // If the system kills this activity with no outcome, fail closed so
         // the waiting command never hangs until its deadline.
         if (!finished) {
+            consent.record("denied", "unlock prompt closed abnormally")
             UnlockManager.complete(
                 UnlockManager.Result(UnlockManager.Outcome.DENIED, "unlock prompt closed")
             )

@@ -53,7 +53,7 @@ final class CompanionTests: XCTestCase {
 
         let image = CompanionResponse.from([
             "ok": true,
-            "result": ["base64": "iVBORw0KGgo=", "width": 1080, "height": 2400]
+            "result": ["base64": "iVBORw0KGgo=", "width": 1080, "height": 2400, "format": "png"]
         ])
         XCTAssertEqual(image.imageBase64, "iVBORw0KGgo=")
         XCTAssertEqual(image.text, "screenshot 1080x2400 png")

@@ -30,18 +30,19 @@ enum CompanionCLI {
 
     static let usage = """
     motomirrorctl companion serve [--port 8765] [--token TOKEN] [--host HOST]
-                                  [--advertise auto|lan|tailscale]
+                                  [--advertise auto|lan|tailscale] [--json]
     motomirrorctl companion addresses [--json]
     motomirrorctl companion status [--host H] [--port P] [--token T]
     motomirrorctl companion pair --host H [--port P] [--token T]
-    motomirrorctl companion call CMD [--args JSON]
+    motomirrorctl companion call CMD [--args JSON] [--timeout SECS] [--json] [--host/--port/--token]
+    motomirrorctl companion wait (--text T | --id ID | --desc D) [--timeout SECS]
     motomirrorctl companion snapshot|tap|text|key|scroll|swipe|longpress|pinch
     motomirrorctl companion screenshot --out PATH
     motomirrorctl companion notifications|apps|open|clipboard|current
     motomirrorctl companion volume [get|set --level N]
     motomirrorctl companion media [play|pause|playPause|next|previous]
     motomirrorctl companion paste TEXT
-    motomirrorctl companion unlock|awake [--seconds N]|release
+    motomirrorctl companion awake [--seconds N]|release
     motomirrorctl companion unlock-request [REASON] [--timeout SECONDS]
                                           [--grant-minutes N]
                                           (waits for the user; clean denied/timeout errors)
@@ -84,8 +85,15 @@ enum CompanionCLI {
                 "FCM wake-on-push disabled: no service-account key at \(FCMServiceAccount.defaultURL.path)"
             )
         }
+        // Phone-scoped credential: persisted once, handed out at pairing.
+        // The master token stays on this Mac (control clients only).
+        // Migration: phones paired before scoping hold the master token;
+        // the relay dual-accepts it for the phone role (see Companion.swift)
+        // until the phone re-pairs and receives the scoped credential.
+        let phoneToken = CompanionConfig.load()?.phoneToken ?? CompanionJSON.token()
         let relay = CompanionRelay(
-            port: UInt16(port), token: token, pairingCode: pairingCode,
+            port: UInt16(port), token: token, phoneToken: phoneToken,
+            pairingCode: pairingCode,
             wakePhone: wakePhone,
             log: { message in writeStandardError(message) }
         )
@@ -111,14 +119,13 @@ enum CompanionCLI {
                     + "(use --advertise tailscale)"
             )
         }
-        let config = CompanionConfig(host: chosen, port: port, token: token)
+        let config = CompanionConfig(host: chosen, port: port, token: token, phoneToken: phoneToken)
         try config.save()
 
         if options.flags.contains("json") {
             let payload: [String: Any] = [
                 "host": chosen,
                 "port": port,
-                "token": token,
                 "pairingCode": pairingCode,
                 "addresses": addresses,
                 "config": CompanionConfig.fileURL.path
@@ -128,10 +135,9 @@ enum CompanionCLI {
         } else {
             writeStandardOutput("Relay listening on port \(port)")
             writeStandardOutput("Addresses: \(addresses.joined(separator: ", "))")
-            writeStandardOutput("Pairing token: \(token)")
-            writeStandardOutput("Pairing code: \(pairingCode) (one-time, for the companion app's Pair button)")
-            writeStandardOutput("Saved to \(CompanionConfig.fileURL.path)")
-            writeStandardOutput("Enter one address and the token in the companion app, then keep this running.")
+            writeStandardOutput("Pairing code: \(pairingCode) (one-time, 5 min, for the companion app's Pair button)")
+            writeStandardOutput("Saved config (0600) to \(CompanionConfig.fileURL.path)")
+            writeStandardOutput("In the companion app, tap Pair with code and enter the code above.")
         }
         while true {
             try await Task.sleep(nanoseconds: 3_600 * 1_000_000_000)
@@ -339,7 +345,7 @@ enum CompanionCLI {
                 "host", "port", "token", "args", "timeout", "out", "max",
                 "x", "y", "index", "text", "id", "desc", "duration", "scale",
                 "package", "action", "level", "seconds", "format", "quality",
-                "reason", "grant-minutes", "file"
+                "reason", "grant-minutes", "file", "eid"
             ],
             flagOptions: ["json"]
         )
@@ -348,37 +354,13 @@ enum CompanionCLI {
         var args: [String: Any] = [:]
         var clientTimeout = try options.double("timeout", default: 30)
 
-        // An index is only meaningful for the snapshot just read, and the
-        // phone may have reconnected since. Resolve it here against a fresh
-        // snapshot, then tap coordinates, so the action cannot hit the wrong
-        // element or fail because the phone restarted.
-        if name == "tap", let index = try options.optionalInteger("index") {
-            let snapshot = try await CompanionControlClient.send(
-                CompanionCommand(cmd: "snapshot", argsJSON: "{}"),
-                config: config,
-                timeout: try options.double("timeout", default: 30)
-            )
-            let result = snapshot.raw["result"] as? [String: Any] ?? [:]
-            let nodes = result["nodes"] as? [[String: Any]] ?? []
-            guard index >= 0, index < nodes.count else {
-                throw CLIError.failure("No element #\(index); the snapshot has \(nodes.count) items.")
-            }
-            let node = nodes[index]
-            let x = (node["x"] as? Int ?? 0) + (node["w"] as? Int ?? 0) / 2
-            let y = (node["y"] as? Int ?? 0) + (node["h"] as? Int ?? 0) / 2
-            args["x"] = x
-            args["y"] = y
-        }
-
         switch name {
         case "snapshot", "state":
             command = "snapshot"
             if let max = try options.optionalInteger("max") { args["maxNodes"] = max }
         case "tap":
             command = "tap"
-            if args.isEmpty {
-                args = try selectorArgs(options, includeDuration: false)
-            }
+            args = try selectorArgs(options, includeDuration: false)
         case "longpress":
             command = "longPress"
             args = try selectorArgs(options, includeDuration: true)
@@ -410,7 +392,9 @@ enum CompanionCLI {
         case "wait":
             command = "wait"
             args = try selectorArgs(options, includeDuration: false)
-            args["timeout"] = try options.integer("timeout", default: 15)
+            let waitSeconds = try options.integer("timeout", default: 15)
+            args["timeout"] = waitSeconds
+            clientTimeout = max(clientTimeout, Double(waitSeconds + 15))
         case "screenshot":
             command = "screenshot"
             if let max = try options.optionalInteger("max") { args["max"] = max }
@@ -460,6 +444,7 @@ enum CompanionCLI {
             }
         case "act":
             command = "act"
+            clientTimeout = max(clientTimeout, 150)
             args["actions"] = try actActions(options)
         case "wait-unlock", "ping":
             // Handled below: they are loops of calls, not one command.
@@ -496,12 +481,16 @@ enum CompanionCLI {
             guard let base64 = response.imageBase64, let png = Data(base64Encoded: base64) else {
                 throw CLIError.failure(response.text)
             }
-            let jpeg = ["jpeg", "jpg"].contains(options.string("format")?.lowercased() ?? "")
+            let resultDict = response.raw["result"] as? [String: Any] ?? [:]
+            let actualFormat = (resultDict["format"] as? String) ?? "jpg"
             let path = expandedPath(
-                options.string("out") ?? "/tmp/motomirror-companion.\(jpeg ? "jpg" : "png")"
+                options.string("out") ?? "/tmp/motomirror-companion.\(actualFormat == "png" ? "png" : "jpg")"
             )
             try ensureParentDirectory(for: path)
             try png.write(to: URL(fileURLWithPath: path), options: .atomic)
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: 0o600], ofItemAtPath: path
+            )
             writeStandardOutput("Screenshot: \(path) (\(png.count) bytes)")
             return 0
         }
@@ -510,6 +499,11 @@ enum CompanionCLI {
             writeStandardOutput(String(decoding: data, as: UTF8.self))
         } else {
             writeStandardOutput(response.text)
+        }
+        if name == "act", response.ok,
+           let result = response.raw["result"] as? [String: Any],
+           result["failed"] as? Bool == true {
+            return 1
         }
         return response.ok ? 0 : 1
     }
@@ -547,12 +541,13 @@ enum CompanionCLI {
     private static func waitUnlock(config: CompanionConfig, options: CommandOptions) async throws -> Int32 {
         let total = try options.double("timeout", default: 120)
         let deadline = Date().addingTimeInterval(total)
+        let session = try await CompanionControlClient.Session.connect(config: config)
+        defer { session.close() }
         while true {
-            let response = try await CompanionControlClient.send(
-                CompanionCommand(cmd: "unlockStatus"),
-                config: config,
-                timeout: 15
-            )
+            let response = try await session.send(CompanionCommand(cmd: "unlockStatus"), timeout: 15)
+            guard response.ok else {
+                throw CLIError.failure("unlockStatus failed: \(response.text)")
+            }
             let result = response.raw["result"] as? [String: Any] ?? [:]
             let locked = result["locked"] as? Bool ?? true
             if !locked {
@@ -572,14 +567,14 @@ enum CompanionCLI {
     }
 
     private static func ping(config: CompanionConfig, options: CommandOptions) async throws -> Int32 {
+        // One persistent authenticated connection for all samples, so the
+        // median measures phone RTT, not repeated handshakes.
+        let session = try await CompanionControlClient.Session.connect(config: config)
+        defer { session.close() }
         var samples: [Double] = []
         for _ in 0..<5 {
             let started = Date()
-            let response = try await CompanionControlClient.send(
-                CompanionCommand(cmd: "ping"),
-                config: config,
-                timeout: 15
-            )
+            let response = try await session.send(CompanionCommand(cmd: "ping"), timeout: 15)
             guard response.ok else { throw CLIError.failure(response.text) }
             samples.append(Date().timeIntervalSince(started) * 1000)
         }
@@ -603,6 +598,7 @@ enum CompanionCLI {
         if let x = try options.optionalInteger("x") { args["x"] = x }
         if let y = try options.optionalInteger("y") { args["y"] = y }
         if let index = try options.optionalInteger("index") { args["index"] = index }
+        if let eid = options.string("eid") { args["eid"] = eid }
         if let text = options.string("text") { args["text"] = text }
         if let id = options.string("id") { args["id"] = id }
         if let desc = options.string("desc") { args["desc"] = desc }

@@ -17,34 +17,47 @@ import android.os.Looper
  *
  * Every start is short-lived by default: the service connects, does its
  * work, and stops itself after [EXTRA_IDLE_MINUTES] without a command
- * (or 90 s if it never connects). Standby is therefore genuinely zero —
- * no socket, no timer, no wakelock. A wake push, boot, or opening the
- * app revives it. (EXTRA_IDLE_MINUTES=0 opts back into persistence.)
+ * (or 90 s if it never connects). Relay standby is therefore zero — no
+ * socket, no timer, no wakelock while parked. (The system-bound
+ * accessibility/notification-listener services remain resident at
+ * near-zero idle cost; they are what let commands work at all.)
+ * A wake push, boot, or opening the app revives the relay.
+ * (EXTRA_IDLE_MINUTES=0 opts back into persistence.)
  */
 class CompanionService : Service() {
     private var relay: RelayClient? = null
+    private var dispatcher: CommandDispatcher? = null
     private var idleMinutes: Int = 0
     private var startedAtMs: Long = 0
     private var everConnected = false
     private val ticker = Handler(Looper.getMainLooper())
     private val tick = object : Runnable {
         override fun run() {
-            if (idleMinutes > 0) {
-                val now = System.currentTimeMillis()
-                val connected = relay?.connectedAtMs ?: 0
-                if (connected > 0) everConnected = true
-                val lastCommand = CommandDispatcher.lastCommandAtMs
-                val idleFor = now - maxOf(lastCommand, connected, startedAtMs)
-                if (everConnected && idleFor > idleMinutes * 60_000L) {
-                    stopSelf()
-                    return
-                }
-                if (!everConnected && now - startedAtMs > 90_000) {
-                    stopSelf()
-                    return
-                }
+            if (idleMinutes <= 0) return // persistent mode: no ticker at all
+            val now = System.currentTimeMillis()
+            val connected = relay?.connectedAtMs ?: 0
+            if (connected > 0) everConnected = true
+            // Idle baseline is last command (or start), NOT last connect:
+            // mere reconnects must not keep the session alive forever.
+            if (UnlockManager.awaiting) {
+                // A consent prompt is on screen: never park mid-unlock.
+                ticker.postDelayed(this, 15_000)
+                return
             }
-            ticker.postDelayed(this, 15_000)
+            val baseline = maxOf(CommandDispatcher.lastCommandAtMs, startedAtMs)
+            val idleLimitMs = idleMinutes * 60_000L
+            if (everConnected && now - baseline > idleLimitMs) {
+                stopSelf()
+                return
+            }
+            if (!everConnected && now - startedAtMs > 90_000) {
+                stopSelf()
+                return
+            }
+            // Sleep until the next moment a decision can change, capped.
+            val deadline = if (everConnected) baseline + idleLimitMs else startedAtMs + 90_000
+            val delay = (deadline - now).coerceIn(10_000, 60_000)
+            ticker.postDelayed(this, delay)
         }
     }
 
@@ -73,8 +86,16 @@ class CompanionService : Service() {
         startInForeground()
         if (relay == null) {
             val settings = SettingsStore(this)
-            relay = RelayClient(this, settings, CommandDispatcher(this)).also { it.start() }
+            dispatcher = CommandDispatcher(this)
+            relay = RelayClient(this, settings, dispatcher!!).also { it.start() }
             ticker.postDelayed(tick, 15_000)
+        } else {
+            // Revival (push/app/boot into a running service): retry now and
+            // restart the never-connected window, or the ticker would kill
+            // the revival before the next backoff retry.
+            startedAtMs = System.currentTimeMillis()
+            everConnected = (relay?.connectedAtMs ?: 0) > 0
+            relay?.retryNow()
         }
         return START_NOT_STICKY
     }
@@ -103,6 +124,8 @@ class CompanionService : Service() {
         ticker.removeCallbacks(tick)
         relay?.stop()
         relay = null
+        dispatcher?.close()
+        dispatcher = null
         super.onDestroy()
     }
 

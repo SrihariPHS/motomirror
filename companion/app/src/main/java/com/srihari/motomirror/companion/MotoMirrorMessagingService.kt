@@ -37,13 +37,18 @@ class MotoMirrorMessagingService : FirebaseMessagingService() {
             "wake push received action=${message.data["action"]} " +
                 "sentAtAgeMs=${sentAt?.let { receivedAt - it }}"
         )
-        // Hold a short wakelock so the service start and first connect are
-        // not raced by doze. High-priority FCM is exempt from FGS-start
-        // background restrictions, this is just belt and braces.
+        val action = message.data["action"]
+        if (action != null && action != "wake") {
+            Log.i(TAG, "ignoring push with action=$action")
+            return
+        }
+        // Short wakelock so the service start and first connect are not
+        // raced by doze; released on connect (see RelayClient.serve).
         try {
             val power = getSystemService(Context.POWER_SERVICE) as PowerManager
-            power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "motomirror:wake")
-                .acquire(60_000)
+            pendingWakeLock?.let { if (it.isHeld) it.release() }
+            pendingWakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "pocketdeck:wake")
+                .apply { acquire(15_000) }
         } catch (error: Exception) {
             Log.w(TAG, "wakelock failed", error)
         }
@@ -57,6 +62,17 @@ class MotoMirrorMessagingService : FirebaseMessagingService() {
     }
 
     companion object {
-        private const val TAG = "MotoMirrorFCM"
+        private const val TAG = "PocketDeckFCM"
+
+        @Volatile
+        private var pendingWakeLock: PowerManager.WakeLock? = null
+
+        fun releasePendingWakeLock() {
+            try {
+                pendingWakeLock?.let { if (it.isHeld) it.release() }
+            } catch (_: Throwable) {
+            }
+            pendingWakeLock = null
+        }
     }
 }

@@ -259,7 +259,7 @@ class MainActivity : Activity() {
             InputType.TYPE_CLASS_TEXT
         )
         portField = textField(content, "Relay port", "8765", InputType.TYPE_CLASS_NUMBER)
-        tokenField = textField(content, "Pairing token", "token", InputType.TYPE_CLASS_TEXT)
+        tokenField = textField(content, "Pairing token", "token", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
         autoStartSwitch = SwitchMaterial(this).apply { text = "Reconnect after reboot" }
         content.addView(autoStartSwitch)
         allowUnlockSwitch = SwitchMaterial(this).apply {

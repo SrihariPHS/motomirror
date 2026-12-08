@@ -120,7 +120,10 @@ public enum FCMJWT {
         let input = signingInput(account: account, now: now)
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("motomirror-fcm-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
         defer { try? FileManager.default.removeItem(at: directory) }
 
         // The PEM arrives with literal \n escapes in JSON; decoded already.
@@ -159,9 +162,12 @@ public enum FCMJWT {
     }
 }
 
-public struct FCMClient: Sendable {
+public final class FCMClient: @unchecked Sendable {
     public let account: FCMServiceAccount
     private let session: URLSession
+    private let lock = NSLock()
+    private var cachedToken: String?
+    private var cachedTokenExpiresAt: Date?
 
     public init(account: FCMServiceAccount, session: URLSession = .shared) {
         self.account = account
@@ -172,10 +178,22 @@ public struct FCMClient: Sendable {
         FCMClient(account: try FCMServiceAccount.load(from: url))
     }
 
-    /// Exchanges the signed JWT for an OAuth access token.
+    /// Exchanges the signed JWT for an OAuth access token. Cached until
+    /// 5 minutes before expiry so repeated wakes cost one POST, not a
+    /// fresh openssl signing + token exchange each time.
     public func accessToken() async throws -> String {
+        lock.lock()
+        if let cachedToken, let expires = cachedTokenExpiresAt,
+           expires.timeIntervalSinceNow > 300 {
+            lock.unlock()
+            return cachedToken
+        }
+        lock.unlock()
         let jwt = try FCMJWT.signed(account: account)
-        var request = URLRequest(url: URL(string: account.oauthTokenURL)!)
+        guard let tokenURL = URL(string: account.oauthTokenURL) else {
+            throw MotoMirrorError.parseFailure("FCM service account has an invalid token_uri.")
+        }
+        var request = URLRequest(url: tokenURL)
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         let form = "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=\(jwt)"
@@ -185,6 +203,7 @@ public struct FCMClient: Sendable {
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let token = object["access_token"] as? String
         else {
+            // (error reproduced below)
             let detail = String(decoding: data, as: UTF8.self)
             throw MotoMirrorError.commandFailed(
                 executable: "FCM OAuth token exchange",
@@ -192,6 +211,11 @@ public struct FCMClient: Sendable {
                 stderr: detail
             )
         }
+        let expiresIn = (object["expires_in"] as? NSNumber)?.doubleValue ?? 3600
+        lock.lock()
+        cachedToken = token
+        cachedTokenExpiresAt = Date().addingTimeInterval(expiresIn)
+        lock.unlock()
         return token
     }
 
@@ -205,13 +229,15 @@ public struct FCMClient: Sendable {
                 "data": ["action": action, "sentAt": String(sentAtMs)],
                 "android": [
                     "priority": "high",
-                    "ttl": "60s"
+                    "ttl": "60s",
+                    "collapse_key": "wake"
                 ]
             ]
         ]
-        var request = URLRequest(
-            url: URL(string: "https://fcm.googleapis.com/v1/projects/\(account.projectID)/messages:send")!
-        )
+        guard let sendURL = URL(string: "https://fcm.googleapis.com/v1/projects/\(account.projectID)/messages:send") else {
+            throw MotoMirrorError.parseFailure("Invalid FCM project id \(account.projectID).")
+        }
+        var request = URLRequest(url: sendURL)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")

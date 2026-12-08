@@ -30,6 +30,13 @@ class CommandDispatcher(private val context: Context) {
     private var wakeLock: PowerManager.WakeLock? = null
 
     companion object {
+        private val BLOCKED_WHILE_UNLOCKING = setOf(
+            "tap", "longPress", "longpress", "long_press", "click", "focus",
+            "type", "setText", "text", "paste", "swipe", "pinch", "scroll",
+            "key", "global", "launch", "openUrl", "open", "clipboard",
+            "notifications", "apps", "act"
+        )
+
         /** Last time any command ran; the service uses it for idle shutdown. */
         @Volatile
         var lastCommandAtMs: Long = System.currentTimeMillis()
@@ -47,6 +54,17 @@ class CommandDispatcher(private val context: Context) {
         Thread(runnable, "motomirror-unlock").apply { isDaemon = true }
     }
 
+    /** Releases the agent wakelock and stops workers (service teardown). */
+    fun close() {
+        try {
+            wakeLock?.let { if (it.isHeld) it.release() }
+        } catch (_: Throwable) {
+        }
+        wakeLock = null
+        worker.shutdownNow()
+        unlockWorker.shutdownNow()
+    }
+
     fun handle(request: JSONObject): JSONObject {
         lastCommandAtMs = System.currentTimeMillis()
         val id = request.optString("id")
@@ -57,9 +75,14 @@ class CommandDispatcher(private val context: Context) {
         val future = executor.submit<Any> { execute(command, arguments) }
         return try {
             val result = future.get(timeoutMillis(command, arguments), TimeUnit.MILLISECONDS)
+            lastCommandAtMs = System.currentTimeMillis() // idle window runs from completion
             response.put("ok", true).put("result", result)
         } catch (_: TimeoutException) {
-            response.put("ok", false).put("error", "timed out (native call still running)")
+            // Cancel so queued work never executes stale after the agent
+            // was told it failed.
+            future.cancel(true)
+            lastCommandAtMs = System.currentTimeMillis()
+            response.put("ok", false).put("error", "timed out (native call cancelled)")
         } catch (error: ExecutionException) {
             val cause = error.cause
             response.put(
@@ -83,6 +106,15 @@ class CommandDispatcher(private val context: Context) {
     }
 
     private fun execute(command: String, args: JSONObject): Any {
+        // While an unlock consent prompt is up, the agent must not be able
+        // to tap/type its own Allow button: input commands are refused
+        // until the user resolves the prompt. Observation stays allowed.
+        if (UnlockManager.awaiting && command in BLOCKED_WHILE_UNLOCKING) {
+            throw IllegalStateException(
+                "denied: an unlock consent prompt is awaiting the user; " +
+                    "input is blocked until it resolves"
+            )
+        }
         val service = PhoneAccessibilityService.instance
         return when (command) {
             "status", "deviceInfo", "info" -> deviceInfo()
@@ -182,6 +214,7 @@ class CommandDispatcher(private val context: Context) {
                     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     clipboard.setPrimaryClip(ClipData.newPlainText("PocketDeck", text))
                     if (!svc.paste()) throw IllegalStateException("No focused editable field.")
+                    clearClipboardIfOurs(clipboard, text)
                 }
                 JSONObject().put("typed", text.length)
             }
@@ -315,7 +348,7 @@ class CommandDispatcher(private val context: Context) {
             ?: "PocketDeck agent"
         val timeoutSeconds = args.optInt("timeoutSeconds", args.optInt("timeout", 120))
             .coerceIn(10, 600)
-        val grantMinutes = args.optInt("grantMinutes", 30).coerceIn(1, 24 * 60)
+        val grantMinutes = args.optInt("grantMinutes", 30).coerceIn(1, 30) // agent-requestable cap
         if (!keyguard.isKeyguardLocked) {
             consent.record("already-unlocked", "device was not locked")
             return JSONObject()
@@ -416,9 +449,10 @@ class CommandDispatcher(private val context: Context) {
         for (position in 0 until actions.length()) {
             val spec = actions.getJSONObject(position)
             val cmd = spec.optString("cmd")
-            if (cmd == "act") {
-                results.put(JSONObject().put("cmd", cmd).put("ok", false).put("error", "nested act"))
-                failure = "nested act at position $position"
+            if (cmd == "act" || cmd == "unlock" || cmd == "unlockRequest" || cmd == "shutdown" || cmd == "park") {
+                val why = "nested $cmd not allowed in act (run it as its own call)"
+                results.put(JSONObject().put("cmd", cmd).put("ok", false).put("error", why))
+                failure = "$cmd: $why"
                 break
             }
             val nested = spec.optJSONObject("args") ?: JSONObject().apply {
@@ -589,6 +623,8 @@ class CommandDispatcher(private val context: Context) {
             .put("connectMs", RelayClient.latestStatus.connectMs)
             .put("rttMs", RelayClient.latestStatus.rttMs)
             .put("pushWakeMs", RelayClient.latestStatus.wakeMs)
+            .put("batteryExempt", power.isIgnoringBatteryOptimizations(context.packageName))
+            .put("rttSampleAtMs", RelayClient.latestStatus.rttAtMs)
             .put("battery", battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY))
             .put("charging", battery.isCharging)
             .put(
@@ -690,6 +726,26 @@ class CommandDispatcher(private val context: Context) {
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         context.startActivity(intent)
         return JSONObject().put("opened", url)
+    }
+
+    /** Best-effort: scrub typed text from the clipboard shortly after a
+     * fallback paste, unless the user has since copied something else. */
+    private fun clearClipboardIfOurs(clipboard: ClipboardManager, text: String) {
+        Thread {
+            try {
+                Thread.sleep(2_000)
+                val clip = clipboard.primaryClip
+                val current = if (clip != null && clip.itemCount > 0) {
+                    clip.getItemAt(0).coerceToText(context).toString()
+                } else {
+                    null
+                }
+                if (current == text) {
+                    clipboard.setPrimaryClip(ClipData.newPlainText("PocketDeck", ""))
+                }
+            } catch (_: Exception) {
+            }
+        }.apply { isDaemon = true }.start()
     }
 
     private fun requireService(service: PhoneAccessibilityService?): PhoneAccessibilityService =

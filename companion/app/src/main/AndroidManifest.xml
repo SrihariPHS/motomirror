@@ -30,6 +30,7 @@
 
         <activity
             android:name=".UnlockActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|fontScale"
             android:excludeFromRecents="true"
             android:exported="false"
             android:showWhenLocked="true"
@@ -78,7 +79,7 @@
 
         <receiver
             android:name=".BootReceiver"
-            android:exported="true">
+            android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />

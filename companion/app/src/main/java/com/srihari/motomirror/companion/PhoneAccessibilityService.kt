@@ -67,7 +67,7 @@ class PhoneAccessibilityService : AccessibilityService() {
             val text = if (password) "" else node.text?.toString()?.trim().orEmpty()
             val desc = if (password) "" else node.contentDescription?.toString()?.trim().orEmpty()
             val id = node.viewIdResourceName.orEmpty()
-            val hint = if (Build.VERSION.SDK_INT >= 26) node.hintText?.toString()?.trim().orEmpty() else ""
+            val hint = if (!password && Build.VERSION.SDK_INT >= 26) node.hintText?.toString()?.trim().orEmpty() else ""
             val cls = node.className?.toString().orEmpty()
             if (text.isNotEmpty() || desc.isNotEmpty() || id.isNotEmpty() ||
                 hint.isNotEmpty() || node.isClickable || node.isEditable

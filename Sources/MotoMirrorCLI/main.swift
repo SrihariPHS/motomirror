@@ -453,7 +453,7 @@ enum CLI {
       motomirrorctl agent tools [--json]
       motomirrorctl agent call TOOL --args JSON [--json]
       motomirrorctl mcp
-      motomirrorctl companion serve|status|pair|call|snapshot|tap|text|key|scroll|swipe|longpress|pinch|screenshot|notifications|apps|open|clipboard|current
+      motomirrorctl companion serve|status|addresses|pair|call|state|act|ping|wake|benchmark|snapshot|tap|text|key|scroll|swipe|longpress|pinch|screenshot|notifications|apps|open|clipboard|current|wait|volume|media|paste|unlock|unlock-request|wait-unlock|awake|release
       motomirrorctl version
       motomirrorctl help
 

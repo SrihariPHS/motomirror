@@ -23,6 +23,7 @@ actor AgentToolbox {
     let client: ADBClient
     let actions: DeviceActions
     let scrcpy: ScrcpyController?
+    private var companionSession: CompanionControlClient.Session?
 
     init(adbURL: URL, scrcpyURL: URL?) {
         client = ADBClient(adbURL: adbURL, runner: ProcessRunner())
@@ -62,14 +63,15 @@ actor AgentToolbox {
             AgentToolSpec(name: "notifications", description: "Read active notifications (package, title, text).", inputSchema: schema([("serial", serial), ("limit", ["type": "integer"])])),
             AgentToolSpec(name: "companion_status", description: "Status of the companion relay and the phone connected to it.", inputSchema: schema([])),
             AgentToolSpec(name: "companion_snapshot", description: "UI snapshot from the companion app (no adb, no wireless debugging).", inputSchema: schema([("maxNodes", ["type": "integer"])])),
-            AgentToolSpec(name: "companion_tap", description: "Tap through the companion app by index, selector, or coordinates.", inputSchema: schema([("index", ["type": "integer"]), ("text", ["type": "string"]), ("id", ["type": "string"]), ("desc", ["type": "string"]), ("x", ["type": "integer"]), ("y", ["type": "integer"])])),
+            AgentToolSpec(name: "companion_tap", description: "Tap through the companion app by snapshot index (against the last snapshot), eid (e12), selector, or coordinates.", inputSchema: schema([("index", ["type": "integer"]), ("eid", ["type": "string"]), ("text", ["type": "string"]), ("id", ["type": "string"]), ("desc", ["type": "string"]), ("x", ["type": "integer"]), ("y", ["type": "integer"])])),
             AgentToolSpec(name: "companion_text", description: "Type unicode text through the companion app.", inputSchema: schema([("text", ["type": "string"])], required: ["text"])),
             AgentToolSpec(name: "companion_key", description: "Global action through the companion app: back, home, recents, notifications, quickSettings, lock, screenshot.", inputSchema: schema([("action", ["type": "string"])], required: ["action"])),
-            AgentToolSpec(name: "companion_screenshot", description: "Screenshot through the companion app, returned as PNG.", inputSchema: schema([("path", ["type": "string"])])),
+            AgentToolSpec(name: "companion_screenshot", description: "Screenshot through the companion app, returned as JPEG.", inputSchema: schema([("path", ["type": "string"])])),
             AgentToolSpec(name: "companion_notifications", description: "Notifications read by the companion app.", inputSchema: schema([])),
             AgentToolSpec(name: "companion_unlock", description: "Request unlock with consent: the user taps Allow on the phone, then authenticates to Android directly; the agent never sees the credential. Waits (default 120s) and returns a clean denied/timeout error.", inputSchema: schema([("reason", ["type": "string"]), ("timeoutSeconds", ["type": "integer"]), ("grantMinutes", ["type": "integer"])])),
             AgentToolSpec(name: "companion_unlock_status", description: "Lock state, active consent grant, and the recent unlock audit log.", inputSchema: schema([])),
             AgentToolSpec(name: "companion_act", description: "Run a batch of companion commands in one call (tap/type/swipe/key/launch...) and get a change report (package + appeared/gone elements) as verification.", inputSchema: schema([("actions", ["type": "array", "items": ["type": "object"]])], required: ["actions"])),
+            AgentToolSpec(name: "companion_wake", description: "Wake a parked/idle phone by FCM push via the relay (no-op success if already connected).", inputSchema: schema([])),
             AgentToolSpec(name: "companion_keep_awake", description: "Hold a partial wake lock so the relay stays reachable while the agent works.", inputSchema: schema([("seconds", ["type": "integer"])])),
             AgentToolSpec(name: "input_text", description: "Type text into the focused field.", inputSchema: schema([("serial", serial), ("text", ["type": "string"])], required: ["text"])),
             AgentToolSpec(name: "input_key", description: "Send an Android key event name.", inputSchema: schema([("serial", serial), ("key", ["type": "string"])], required: ["key"])),
@@ -226,18 +228,18 @@ actor AgentToolbox {
                 return .init(text: String(decoding: data, as: UTF8.self))
             case "companion_snapshot":
                 return .init(text: try await companion("snapshot", [
-                    "maxNodes": argumentInt("maxNodes", arguments) ?? 200
+                    "maxNodes": argumentInt("maxNodes", arguments) ?? 400
                 ]).text)
             case "companion_tap":
                 var args: [String: Any] = [:]
-                for key in ["text", "id", "desc"] {
+                for key in ["text", "id", "desc", "eid"] {
                     if let value = arguments[key] as? String, !value.isEmpty { args[key] = value }
                 }
                 for key in ["index", "x", "y"] {
                     if let value = argumentInt(key, arguments) { args[key] = value }
                 }
                 guard !args.isEmpty else {
-                    throw MotoMirrorError.invalidInput("Give index, x/y, or text/id/desc.")
+                    throw MotoMirrorError.invalidInput("Give index, eid, x/y, or text/id/desc.")
                 }
                 return .init(text: try await companion("tap", args).text)
             case "companion_text":
@@ -254,11 +256,13 @@ actor AgentToolbox {
                     throw MotoMirrorError.parseFailure(response.text)
                 }
                 let requested = (arguments["path"] as? String)?.trimmingCharacters(in: .whitespaces)
+                let format = (response.raw["result"] as? [String: Any])?["format"] as? String ?? "jpg"
                 let path = requested?.isEmpty == false
                     ? expandedPath(requested!)
-                    : "/tmp/motomirror-companion-\(Int(Date().timeIntervalSince1970)).png"
+                    : "/tmp/motomirror-companion-\(Int(Date().timeIntervalSince1970)).\(format == "png" ? "png" : "jpg")"
                 try ensureParent(path)
                 try data.write(to: URL(fileURLWithPath: path), options: .atomic)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
                 return .init(
                     text: "Screenshot: \(path) (\(data.count) bytes)",
                     imageBase64: base64
@@ -274,18 +278,29 @@ actor AgentToolbox {
                 if let minutes = argumentInt("grantMinutes", arguments) {
                     unlockArgs["grantMinutes"] = minutes
                 }
-                return .init(text: try await companion(
+                let unlockResponse = try await companion(
                     "unlock", unlockArgs, timeout: TimeInterval(promptSeconds + 20)
-                ).text)
+                )
+                return .init(text: unlockResponse.text, isError: !unlockResponse.ok)
             case "companion_unlock_status":
                 return .init(text: try await companion("unlockStatus", [:]).text)
             case "companion_act":
                 guard let actions = arguments["actions"] as? [[String: Any]] else {
                     throw MotoMirrorError.invalidInput("Missing argument actions (array of {cmd,args}).")
                 }
-                return .init(text: try await companion(
+                let actResponse = try await companion(
                     "act", ["actions": actions], timeout: 150
-                ).text)
+                )
+                let actFailed = ((actResponse.raw["result"] as? [String: Any])?["failed"] as? Bool) ?? false
+                return .init(text: actResponse.text, isError: !actResponse.ok || actFailed)
+            case "companion_wake":
+                let config = try companionConfig()
+                let reply = try await CompanionControlClient.wake(config: config)
+                let ok = reply["ok"] as? Bool == true
+                let text = ok
+                    ? "wake push sent"
+                    : (reply["error"] as? String ?? "wake failed")
+                return .init(text: text, isError: !ok)
             case "companion_keep_awake":
                 return .init(text: try await companion("keepAwake", [
                     "seconds": argumentInt("seconds", arguments) ?? 600
@@ -395,11 +410,23 @@ actor AgentToolbox {
     ) async throws -> CompanionResponse {
         let config = try companionConfig()
         let data = try JSONSerialization.data(withJSONObject: arguments, options: [.sortedKeys])
-        return try await CompanionControlClient.send(
-            CompanionCommand(cmd: command, argsJSON: String(decoding: data, as: UTF8.self)),
-            config: config,
-            timeout: timeout
-        )
+        let payload = String(decoding: data, as: UTF8.self)
+        func sendOnce() async throws -> CompanionResponse {
+            if companionSession == nil {
+                companionSession = try await CompanionControlClient.Session.connect(config: config)
+            }
+            return try await companionSession!.send(
+                CompanionCommand(cmd: command, argsJSON: payload), timeout: timeout
+            )
+        }
+        do {
+            return try await sendOnce()
+        } catch let error as MotoMirrorError {
+            if case .timeout = error { throw error } // command may still be running; never auto-retry
+            companionSession?.close()
+            companionSession = nil
+            return try await sendOnce()
+        }
     }
 
     private func resolveSerial(_ requested: String?) async throws -> String {

@@ -24,8 +24,12 @@ class ConsentStore(context: Context) {
         get() = prefs.getInt("grantMinutes", 0)
         set(value) { prefs.edit().putInt("grantMinutes", value).apply() }
 
+    private val storeLock = Object()
+
     /** True while a previously approved grant is still in its window. */
-    fun grantActive(nowMs: Long = System.currentTimeMillis()): Boolean {
+    fun grantActive(nowMs: Long = System.currentTimeMillis()): Boolean = synchronized(storeLock) { grantActiveLocked(nowMs) }
+
+    private fun grantActiveLocked(nowMs: Long): Boolean {
         val until = grantUntilMs
         if (until <= 0L) return false
         if (nowMs < until) return true
@@ -38,11 +42,17 @@ class ConsentStore(context: Context) {
     }
 
     fun setGrant(minutes: Int, nowMs: Long = System.currentTimeMillis()) {
-        grantMinutes = minutes
-        grantUntilMs = nowMs + minutes * 60_000L
+        synchronized(storeLock) {
+            grantMinutes = minutes
+            grantUntilMs = nowMs + minutes * 60_000L
+        }
     }
 
     fun record(event: String, detail: String = "", minutes: Int = 0) {
+        synchronized(storeLock) { recordLocked(event, detail, minutes) }
+    }
+
+    private fun recordLocked(event: String, detail: String = "", minutes: Int = 0) {
         val entries = events()
         val entry = JSONObject()
             .put("ts", System.currentTimeMillis())
@@ -124,6 +134,7 @@ object UnlockManager {
                 val left = deadlineMs - System.currentTimeMillis()
                 if (left <= 0) {
                     pending = poll()
+                    if (pending == null) awaiting = false
                     break
                 }
                 lock.wait(minOf(left, 250L))

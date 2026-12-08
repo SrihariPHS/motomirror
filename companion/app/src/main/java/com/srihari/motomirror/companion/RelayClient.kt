@@ -18,8 +18,11 @@ import java.util.UUID
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import javax.crypto.Cipher
 import javax.crypto.Mac
+import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import java.security.SecureRandom
 
 /**
  * One outbound, challenge-authenticated TCP connection to the MotoMirror
@@ -51,6 +54,7 @@ class RelayClient(
         val transport: Transport = Transport.UNKNOWN,
         val connectMs: Long = 0,
         val rttMs: Long = 0,
+        val rttAtMs: Long = 0,
         val wakeMs: Long = 0
     ) {
         val summary: String
@@ -78,7 +82,8 @@ class RelayClient(
         val socket: Socket,
         val reader: BufferedReader,
         val writer: BufferedWriter,
-        val connectMs: Long
+        val connectMs: Long,
+        val sessionKey: SecretKeySpec
     )
 
     private val generation = GENERATION.incrementAndGet()
@@ -105,11 +110,16 @@ class RelayClient(
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var discovered: Pair<String, Int>? = null
 
+    @Volatile private var sessionKey: SecretKeySpec? = null
+    @Volatile private var activeNetwork: Network? = null
+
     @Volatile private var liveTransport: Transport = Transport.UNKNOWN
     @Volatile private var liveHost = ""
     @Volatile private var livePort = 0
     @Volatile private var liveConnectMs: Long = 0
     @Volatile private var liveRttMs: Long = 0
+    @Volatile private var liveRttAtMs: Long = 0
+    @Volatile private var backoffMs: Long = 1_000L
     @Volatile private var liveWakeMs: Long = 0
 
     fun start() {
@@ -124,6 +134,7 @@ class RelayClient(
 
     fun stop() {
         running = false
+        commandExecutor.shutdownNow()
         retryNow()
         closeAllSockets()
         unregisterNetworkCallback()
@@ -156,7 +167,7 @@ class RelayClient(
     }
 
     private fun loop() {
-        var backoff = 1_000L
+        var backoff = backoffMs
         while (running) {
             val token = settings.token
             if (token.isEmpty()) {
@@ -183,6 +194,7 @@ class RelayClient(
                 backoff = 1_000L
                 lastFailure = null
             } catch (error: Exception) {
+                backoff = backoffMs
                 lastFailure = "${error.message ?: error.javaClass.simpleName}"
             } finally {
                 try {
@@ -239,16 +251,17 @@ class RelayClient(
     /** Races every candidate; the first authenticated connection wins. */
     private fun connectRace(candidates: List<Candidate>, token: String): Attempt {
         val outcomes = LinkedBlockingQueue<Any>()
+        val raceDone = java.util.concurrent.atomic.AtomicBoolean(false)
         for (candidate in candidates) {
             Thread({
                 try {
-                    outcomes.put(attempt(candidate, token))
+                    outcomes.put(attempt(candidate, token, raceDone))
                 } catch (error: Exception) {
                     outcomes.put("${error.message ?: error.javaClass.simpleName} (${candidate.host}:${candidate.port})")
                 }
             }, "motomirror-connect").apply { isDaemon = true; start() }
         }
-        val deadline = System.currentTimeMillis() + 8_000
+        val deadline = System.currentTimeMillis() + 12_000
         var failures = 0
         var firstFailure = ""
         while (running && System.currentTimeMillis() < deadline) {
@@ -256,9 +269,11 @@ class RelayClient(
             if (left <= 0) break
             val outcome = outcomes.poll(left, TimeUnit.MILLISECONDS) ?: break
             if (outcome is Attempt) {
+                raceDone.set(true)
                 synchronized(attemptSockets) {
                     attemptSockets.filter { it !== outcome.socket }
                         .forEach { try { it.close() } catch (_: Exception) {} }
+                    attemptSockets.remove(outcome.socket)
                 }
                 return outcome
             }
@@ -272,7 +287,12 @@ class RelayClient(
         throw IOException(firstFailure.ifEmpty { "all relay addresses failed" })
     }
 
-    private fun attempt(candidate: Candidate, token: String): Attempt {
+    private fun attempt(
+        candidate: Candidate,
+        token: String,
+        raceDone: java.util.concurrent.atomic.AtomicBoolean
+    ): Attempt {
+        if (raceDone.get()) throw IOException("race already won")
         publish(State.CONNECTING, "Connecting to ${candidate.host}:${candidate.port}",
             host = candidate.host, port = candidate.port)
         val started = System.currentTimeMillis()
@@ -286,27 +306,44 @@ class RelayClient(
         val writer = BufferedWriter(OutputStreamWriter(connection.getOutputStream()))
 
         val clientNonce = UUID.randomUUID().toString().replace("-", "")
-        send(writer, hello(clientNonce))
+        sendPlain(writer, hello(clientNonce))
         val first = JSONObject(reader.readLine() ?: throw IOException("relay closed the connection"))
-        val welcome = if (first.optString("type") == "challenge") {
-            send(
-                writer,
-                JSONObject().put("type", "auth").put(
-                    "proof",
-                    proof(token, first.optString("nonce"), clientNonce, "phone")
-                )
-            )
-            JSONObject(reader.readLine() ?: throw IOException("relay closed during auth"))
-        } else {
-            first
+        if (first.optString("type") != "challenge") {
+            // Unsolicited welcome (or error): never trust a relay that does
+            // not answer the challenge with its own proof first.
+            throw IOException(first.optString("error", "relay did not issue a challenge"))
         }
+        val serverNonce = first.optString("nonce")
+        val expectedServerProof = proof(token, clientNonce, "server", serverNonce)
+        val relayProof = first.optString("proof")
+        val legacyProof = first.optString("proofLegacy")
+        val proofOk = (relayProof.isNotEmpty() && constantTimeEquals(relayProof, expectedServerProof)) ||
+            (legacyProof.isNotEmpty() && constantTimeEquals(legacyProof, expectedServerProof))
+        if (!proofOk) {
+            throw IOException("relay authentication failed: bad server proof")
+        }
+        if (raceDone.get()) throw IOException("race already won")
+        sendPlain(
+            writer,
+            JSONObject().put("type", "auth").put(
+                "proof",
+                proof(token, serverNonce, clientNonce, "phone")
+            )
+        )
+        val welcome = JSONObject(reader.readLine() ?: throw IOException("relay closed during auth"))
         if (welcome.optString("type") != "welcome") {
             throw IOException(welcome.optString("error", "relay rejected this phone"))
         }
-        return Attempt(candidate, connection, reader, writer, System.currentTimeMillis() - started)
+        if (raceDone.get()) throw IOException("race already won")
+        val sessionKey = sessionKey(token, serverNonce, clientNonce)
+        return Attempt(
+            candidate, connection, reader, writer,
+            System.currentTimeMillis() - started, sessionKey
+        )
     }
 
     private fun serve(connection: Attempt) {
+        sessionKey = connection.sessionKey
         socket = connection.socket
         // Long read timeout: idle chatter is a ping at most every 45 s, and
         // only while a session window is open (standby service is stopped).
@@ -321,10 +358,17 @@ class RelayClient(
         // STATUS.md reports.
         val wakeAt = settings.pendingWakeAtMs
         if (wakeAt > 0) {
-            liveWakeMs = maxOf(0, connectedAtMs - wakeAt)
-            settings.lastWakeMs = liveWakeMs
+            val age = connectedAtMs - wakeAt
+            // Stamps older than 2 min are stale (failed/cancelled wake):
+            // don't attribute them to this ordinary reconnect.
+            liveWakeMs = if (age in 0..120_000) age else 0
+            if (liveWakeMs > 0) settings.lastWakeMs = liveWakeMs
             settings.pendingWakeAtMs = 0
         }
+        // Successful connect resets reconnect backoff (serve() always
+        // throws on exit, so resetting after serve() was unreachable).
+        backoffMs = 1_000L
+        MotoMirrorMessagingService.releasePendingWakeLock()
         publish(State.CONNECTED, "Connected", host = liveHost, port = livePort)
         val reader = connection.reader
         val writer = connection.writer
@@ -334,14 +378,25 @@ class RelayClient(
         if (pushToken.isNotEmpty()) {
             send(writer, JSONObject().put("type", "pushToken").put("token", pushToken))
         }
+        var missedPings = 0
         while (running) {
             val line = try {
                 reader.readLine()
             } catch (_: SocketTimeoutException) {
                 send(writer, JSONObject().put("type", "ping").put("ts", System.currentTimeMillis()))
+                missedPings++
+                // Half-open detection: three unanswered intervals (~135 s)
+                // and we declare the socket dead and reconnect elsewhere.
+                // (Relay-side staleness bounds this too, at ~150 s.)
+                if (missedPings >= 3) throw IOException("dead socket: no answer to 3 pings")
                 continue
             } ?: break
-            val message = JSONObject(line)
+            missedPings = 0
+            val message = try {
+                decodeLine(line)
+            } catch (_: Exception) {
+                continue // one malformed line must not kill the session
+            }
             when (message.optString("type")) {
                 // Async: an unlock waits minutes on a human and must not
                 // block the read loop (status/snapshot/ping stay live).
@@ -363,6 +418,7 @@ class RelayClient(
                 "pong" -> {
                     if (message.has("ts")) {
                         liveRttMs = maxOf(0, System.currentTimeMillis() - message.getLong("ts"))
+                        liveRttAtMs = System.currentTimeMillis()
                         publish(State.CONNECTED, "Connected", host = liveHost, port = livePort)
                     }
                 }
@@ -404,10 +460,24 @@ class RelayClient(
         return digest.joinToString("") { "%02x".format(it) }
     }
 
+    /** Sends one message, encrypted under the session key when set. */
     private fun send(writer: BufferedWriter, message: JSONObject) {
         try {
+            val key = sessionKey
+            val wire: JSONObject = if (key != null && message.optString("type") != "enc") {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                val nonce = ByteArray(12).also { SecureRandom().nextBytes(it) }
+                cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, nonce))
+                val sealed = cipher.doFinal(message.toString().toByteArray(Charsets.UTF_8))
+                val combined = nonce + sealed
+                JSONObject()
+                    .put("type", "enc")
+                    .put("data", android.util.Base64.encodeToString(combined, android.util.Base64.NO_WRAP))
+            } else {
+                message
+            }
             synchronized(writer) {
-                writer.write(message.toString())
+                writer.write(wire.toString())
                 writer.write("\n")
                 writer.flush()
             }
@@ -415,6 +485,51 @@ class RelayClient(
             // Socket is dying; the read loop will notice and reconnect.
             // Swallow here so async command threads never crash the process.
         }
+    }
+
+    /** Plaintext send, handshake only (before a session key exists). */
+    private fun sendPlain(writer: BufferedWriter, message: JSONObject) {
+        synchronized(writer) {
+            writer.write(message.toString())
+            writer.write("\n")
+            writer.flush()
+        }
+    }
+
+    /** Parses one wire line, decrypting enc frames when keyed. */
+    private fun decodeLine(line: String): JSONObject {
+        val parsed = JSONObject(line)
+        val key = sessionKey ?: return parsed
+        if (parsed.optString("type") != "enc") {
+            throw IOException("unencrypted frame after session established")
+        }
+        val combined = android.util.Base64.decode(parsed.optString("data"), android.util.Base64.NO_WRAP)
+        require(combined.size > 28) { "encrypted frame too short" }
+        val nonce = combined.copyOfRange(0, 12)
+        val cipherText = combined.copyOfRange(12, combined.size)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, nonce))
+        return JSONObject(String(cipher.doFinal(cipherText), Charsets.UTF_8))
+    }
+
+    private fun sessionKey(token: String, serverNonce: String, clientNonce: String): SecretKeySpec {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(token.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+        val bytes = mac.doFinal("session:$serverNonce:$clientNonce".toByteArray(Charsets.UTF_8))
+        return SecretKeySpec(bytes, "AES")
+    }
+
+    private fun constantTimeEquals(a: String, b: String): Boolean {
+        val ab = a.toByteArray(Charsets.UTF_8)
+        val bb = b.toByteArray(Charsets.UTF_8)
+        var diff = ab.size xor bb.size
+        val n = maxOf(ab.size, bb.size)
+        for (i in 0 until n) {
+            val x = if (i < ab.size) ab[i].toInt() else 0
+            val y = if (i < bb.size) bb[i].toInt() else 0
+            diff = diff or (x xor y)
+        }
+        return diff == 0
     }
 
     /** Waits, but wakes early on retryNow(), and keeps the countdown visible. */
@@ -431,7 +546,7 @@ class RelayClient(
                 val left = deadline - System.currentTimeMillis()
                 if (left <= 0) break
                 publish(state, detail, ((left + 999) / 1000).toInt(), host, port)
-                waitLock.wait(minOf(left, 1_000L))
+                waitLock.wait(minOf(left, 5_000L))
             }
             retryRequested = false
         }
@@ -458,6 +573,7 @@ class RelayClient(
                 },
                 connectMs = liveConnectMs,
                 rttMs = liveRttMs,
+                rttAtMs = liveRttAtMs,
                 wakeMs = liveWakeMs
             )
         }
@@ -467,15 +583,20 @@ class RelayClient(
         if (networkCallback != null) return
         val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             ?: return
+        activeNetwork = try { manager.activeNetwork } catch (_: Exception) { null }
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                // The initial callback for an already-available network must
-                // not kill a healthy connection (it would strand any
-                // long-running command such as an unlock wait).
-                if (latestStatus.state != State.CONNECTED) retryNow()
+                // Ignore the initial callback for the network we are already
+                // connected on (it would strand long-running commands);
+                // act when the default network actually changes.
+                val previous = activeNetwork
+                activeNetwork = network
+                if (latestStatus.state == State.CONNECTED && network == previous) return
+                retryNow()
             }
 
             override fun onLost(network: Network) {
+                if (network == activeNetwork) activeNetwork = null
                 try {
                     socket?.close()
                 } catch (_: Exception) {
