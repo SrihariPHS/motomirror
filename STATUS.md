@@ -70,10 +70,8 @@ verification ran on the mini via `adb -s ZY22K8ZRM8` + the relay.
 - FCM live path needs the two Firebase files (NEEDS USER #1). Until then
   wake-on-push is code-complete but inert; app falls back to persistent
   connection (boot: short-lived only when a push token exists).
-- Full allow+authenticate success *CLI* result: phone-side event verified
-  (`unlocked | system credential confirmed`), but that run predated the
-  async-dispatch fix and its CLI reply was lost. One user finger-tap on a
-  fresh `unlock-request` closes it (NEEDS USER #2).
+- Full allow+authenticate success CLI result: DONE 2026-12-08 (clean
+  `unlocked:true` JSON, grant active).
 - Tailscale relay-over-TS app RTT pending a TS-only run (#3 follow-up); tunnel benchmark pending (#4).
 - Timeout audit log can double-entry when activity and dispatcher
   deadlines race (mitigated with +2 s grace; cosmetic only).
@@ -85,23 +83,28 @@ verification ran on the mini via `adb -s ZY22K8ZRM8` + the relay.
 1. **Firebase files** (blocks live FCM): `companion/app/google-services.json`
    for project `motomirror-companion` (app id
    `com.srihari.motomirror.companion`) + service-account key at
-   `~/.config/motomirror/fcm-service-account.json` **on the mini**. Or say
-   "create the project" and give the Google account steps only you can do
-   (no password entry by agent). Then: rebuild APK, reinstall, open app
-   once, restart relay, `companion wake` test.
-2. **One finger unlock**: run/ask for `motomirrorctl companion
-   unlock-request` on the mini, tap Allow once, authenticate. Confirms the
-   clean `unlocked` CLI result end-to-end.
+   `~/.config/motomirror/fcm-service-account.json` **on the mini**.
+   Attempted 2026-12-08 via agent browser: no browser attached to this
+   session (Browse extension disconnected, in-app pane unattached), and
+   Google sign-in is the user's anyway. Fastest path: sign in at
+   console.firebase.google.com in any Chrome, add the Android app (or use
+   the existing project), download both files to the paths above — then
+   ping the agent to rebuild/reinstall/restart/wake-test.
+2. ~~One finger unlock~~ DONE 2026-12-08: user tapped Allow +
+   authenticated; CLI returned clean `unlocked:true, state:unlocked,
+   detail:credential confirmed`, grant active.
 3. ~~Tailscale on the phone~~ DONE 2026-12-08: signed in, peer active
    direct (see latency table). Optional follow-up: force TS-only run
    (remove LAN from phone host list temporarily) to measure relay-over-TS
    app RTT; tunnel-level numbers above are the honest proxy until then.
-4. **Cloudflare Tunnel decision**: confirm domain/hostname for the
-   fallback (`*.example.com` → mini:8765 via cloudflared TCP ingress) and
-   add it to the phone's host list; agent then benchmarks it.
-5. **Motorola battery**: set MotoMirror Companion battery to
-   "Unrestricted" (Settings → Apps) if not already — helps the service
-   survive; app checklist shows optimization state.
+4. **Cloudflare Tunnel**: assessed 2026-12-08 — a plain
+   `*.inkwork.studio → tcp://localhost:8765` ingress does NOT work for the
+   companion's raw-TCP socket (Cloudflare edge needs a WARP/cloudflared
+   client on the phone). Tailscale direct already covers anywhere-access,
+   so tunnel fallback is deferred unless a WS transport is built. No
+   broken hostname was registered.
+5. ~~Motorola battery~~ DONE 2026-12-08: `dumpsys deviceidle whitelist`
+   now contains the companion (adb `deviceidle whitelist +pkg`).
 6. After any future APK install/force-stop: re-enable Accessibility
    (Android turns it off) — one tap in the companion app's checklist.
 
