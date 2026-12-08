@@ -41,6 +41,10 @@ class MainActivity : Activity() {
     private lateinit var statusDot: View
     private lateinit var statusTitle: TextView
     private lateinit var targetLine: TextView
+    private lateinit var transportLine: TextView
+    private lateinit var tailscaleButton: MaterialButton
+    private lateinit var checklistText: TextView
+    private lateinit var grantLogText: TextView
     private lateinit var tailscalePill: TextView
     private lateinit var batteryPill: TextView
     private lateinit var accessibilityPill: TextView
@@ -104,6 +108,7 @@ class MainActivity : Activity() {
         column.addView(pairCard())
         column.addView(connectionCard())
         column.addView(permissionsCard())
+        column.addView(grantCard())
         column.addView(TextView(this).apply {
             text = "The phone dials out to the relay, so it works on any network. Keep Tailscale on for access from anywhere."
             textSize = 12f
@@ -161,9 +166,15 @@ class MainActivity : Activity() {
         targetLine = TextView(this).apply {
             text = "Target -"
             textSize = 13f
-            setPadding(0, dp(4), 0, dp(10))
+            setPadding(0, dp(4), 0, dp(2))
         }
         content.addView(targetLine)
+        transportLine = TextView(this).apply {
+            text = "Transport -"
+            textSize = 13f
+            setPadding(0, 0, 0, dp(10))
+        }
+        content.addView(transportLine)
 
         val pills = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         tailscalePill = pill("Tailscale off") { openTailscale() }
@@ -191,6 +202,13 @@ class MainActivity : Activity() {
         pills2.addView(accessibilityPill)
         pills2.addView(notificationsPill)
         content.addView(pills2)
+
+        tailscaleButton = MaterialButton(this).apply {
+            text = "Open Tailscale"
+            setPadding(0, dp(8), 0, 0)
+            setOnClickListener { openTailscale() }
+        }
+        content.addView(tailscaleButton)
 
         connectButton = MaterialButton(this).apply {
             text = "Connect"
@@ -262,6 +280,11 @@ class MainActivity : Activity() {
 
     private fun permissionsCard(): View {
         val (card, content) = card("Permissions the agent needs")
+        checklistText = TextView(this).apply {
+            textSize = 13f
+            setPadding(0, 0, 0, dp(10))
+        }
+        content.addView(checklistText)
         content.addView(permissionButton("Accessibility service", {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }))
@@ -280,6 +303,32 @@ class MainActivity : Activity() {
                 startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
             }
         }))
+        return card
+    }
+
+    private fun grantCard(): View {
+        val (card, content) = card("Unlock consent log")
+        content.addView(TextView(this).apply {
+            text = "Every unlock request, grant, denial and expiry. A grant only skips the Allow tap — the system lock prompt still happens every time."
+            textSize = 13f
+            setPadding(0, 0, 0, dp(8))
+        })
+        grantLogText = TextView(this).apply {
+            textSize = 12f
+            text = "No unlock requests yet."
+        }
+        content.addView(grantLogText)
+        content.addView(MaterialButton(this).apply {
+            text = "Revoke unlock grant"
+            setPadding(0, dp(8), 0, 0)
+            setOnClickListener {
+                val store = ConsentStore(this@MainActivity)
+                store.grantUntilMs = 0
+                store.grantMinutes = 0
+                store.record("revoked", "grant revoked by user in app")
+                toast("Unlock grant revoked")
+            }
+        })
         return card
     }
 
@@ -348,8 +397,22 @@ class MainActivity : Activity() {
         val port = portField.text?.toString()?.ifEmpty { settings.relayPort.toString() }.orEmpty()
         targetLine.text = "Target $host:$port"
 
+        val latency = when {
+            status.rttMs > 0 -> " · ${status.rttMs} ms"
+            status.connectMs > 0 -> " · connected in ${status.connectMs} ms"
+            else -> ""
+        }
+        val wake = if (status.wakeMs > 0) " · last push wake ${status.wakeMs} ms" else ""
+        val via = if (status.host.isNotEmpty()) " via ${status.host}:${status.port}" else ""
+        transportLine.text = "Transport ${status.transport.label}$via$latency$wake"
+
         val tailscale = TailscaleNetwork.read(this)
         tailscalePill.text = tailscale.summary
+        tailscaleButton.text = if (tailscale.connected) {
+            "Tailscale on · ${tailscale.tailscaleAddress} (tap to open)"
+        } else {
+            "Tailscale is off — tap to open Tailscale"
+        }
         accessibilityPill.text =
             if (PhoneAccessibilityService.isRunning()) "Accessibility on" else "Accessibility off"
         notificationsPill.text =
@@ -359,6 +422,17 @@ class MainActivity : Activity() {
             if (power.isIgnoringBatteryOptimizations(packageName)) "Battery unrestricted"
             else "Battery optimized"
         connectButton.text = if (CompanionService.running) "Disconnect" else "Connect"
+
+        fun mark(ok: Boolean) = if (ok) "✓" else "✗"
+        checklistText.text = listOf(
+            "${mark(PhoneAccessibilityService.isRunning())} Accessibility service (control + UI tree)",
+            "${mark(PhoneAccessibilityService.isRunning())} Screen capture (accessibility screenshot)",
+            "${mark(PhoneNotificationListener.instance != null)} Notification access",
+            "${mark(power.isIgnoringBatteryOptimizations(packageName))} Battery optimization exempt"
+        ).joinToString("\n")
+
+        val grantLines = ConsentStore(this).recentLines(8)
+        grantLogText.text = if (grantLines.isEmpty()) "No unlock requests yet." else grantLines.joinToString("\n")
     }
 
     // MARK: - Actions

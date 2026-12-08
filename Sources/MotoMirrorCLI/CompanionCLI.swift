@@ -15,9 +15,10 @@ enum CompanionCLI {
         case "status": return try await status(rest)
         case "call": return try await call(rest)
         case "pair": return try await pair(rest)
-        case "snapshot", "tap", "text", "key", "scroll", "swipe", "longpress",
+        case "snapshot", "state", "tap", "text", "key", "scroll", "swipe", "longpress",
              "pinch", "screenshot", "notifications", "apps", "open", "clipboard",
-             "current", "wait", "volume", "media", "paste", "unlock", "awake", "release":
+             "current", "wait", "volume", "media", "paste", "unlock", "unlock-request",
+             "wait-unlock", "act", "ping", "awake", "release":
             return try await shortcut(subcommand, rest)
         default:
             throw CLIError.usage(usage)
@@ -38,6 +39,14 @@ enum CompanionCLI {
     motomirrorctl companion media [play|pause|playPause|next|previous]
     motomirrorctl companion paste TEXT
     motomirrorctl companion unlock|awake [--seconds N]|release
+    motomirrorctl companion unlock-request [REASON] [--timeout SECONDS]
+                                          [--grant-minutes N]
+                                          (waits for the user; clean denied/timeout errors)
+    motomirrorctl companion wait-unlock [--timeout SECONDS]
+    motomirrorctl companion state [--max N] [--json]   (alias of snapshot)
+    motomirrorctl companion act --file ACTIONS.json | --args JSON [--json]
+                                          (batched actions + change report)
+    motomirrorctl companion ping [--json]  (5 relay->phone ping RTTs, median)
     """
 
     // MARK: serve
@@ -184,13 +193,15 @@ enum CompanionCLI {
             valueOptions: [
                 "host", "port", "token", "args", "timeout", "out", "max",
                 "x", "y", "index", "text", "id", "desc", "duration", "scale",
-                "package", "action", "level", "seconds", "format", "quality"
+                "package", "action", "level", "seconds", "format", "quality",
+                "reason", "grant-minutes", "file"
             ],
             flagOptions: ["json"]
         )
         let config = try resolveConfig(options)
         var command = "snapshot"
         var args: [String: Any] = [:]
+        var clientTimeout = try options.double("timeout", default: 30)
 
         // An index is only meaningful for the snapshot just read, and the
         // phone may have reconnected since. Resolve it here against a fresh
@@ -215,7 +226,7 @@ enum CompanionCLI {
         }
 
         switch name {
-        case "snapshot":
+        case "snapshot", "state":
             command = "snapshot"
             if let max = try options.optionalInteger("max") { args["maxNodes"] = max }
         case "tap":
@@ -290,8 +301,24 @@ enum CompanionCLI {
             let text = options.string("text") ?? options.positionals.joined(separator: " ")
             guard !text.isEmpty else { throw CLIError.usage("Use companion paste TEXT.") }
             args["text"] = text
-        case "unlock":
+        case "unlock", "unlock-request":
             command = "unlock"
+            let promptSeconds = try options.optionalInteger("timeout") ?? 120
+            args["timeoutSeconds"] = promptSeconds
+            // The phone waits on a human; never cut it off client-side first.
+            clientTimeout = max(clientTimeout, Double(promptSeconds + 20))
+            if let reason = options.string("reason") ?? positionalText(options) {
+                args["reason"] = reason
+            }
+            if let minutes = try options.optionalInteger("grant-minutes") {
+                args["grantMinutes"] = minutes
+            }
+        case "act":
+            command = "act"
+            args["actions"] = try actActions(options)
+        case "wait-unlock", "ping":
+            // Handled below: they are loops of calls, not one command.
+            break
         case "awake":
             command = "keepAwake"
             args["seconds"] = try options.integer("seconds", default: 600)
@@ -299,6 +326,13 @@ enum CompanionCLI {
             command = "releaseAwake"
         default:
             break
+        }
+
+        if name == "wait-unlock" {
+            return try await waitUnlock(config: config, options: options)
+        }
+        if name == "ping" {
+            return try await ping(config: config, options: options)
         }
 
         let argsJSON: String
@@ -311,7 +345,7 @@ enum CompanionCLI {
         let response = try await CompanionControlClient.send(
             CompanionCommand(cmd: command, argsJSON: argsJSON),
             config: config,
-            timeout: try options.double("timeout", default: 30)
+            timeout: clientTimeout
         )
         if name == "screenshot" {
             guard let base64 = response.imageBase64, let png = Data(base64Encoded: base64) else {
@@ -333,6 +367,88 @@ enum CompanionCLI {
             writeStandardOutput(response.text)
         }
         return response.ok ? 0 : 1
+    }
+
+    private static func positionalText(_ options: CommandOptions) -> String? {
+        let text = options.positionals.joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
+    }
+
+    /// Actions may come from --file, --args, or a positional JSON string.
+    /// Accepts a bare array or an {"actions": [...]} object.
+    private static func actActions(_ options: CommandOptions) throws -> Any {
+        let source: String
+        if let file = options.string("file") {
+            let path = expandedPath(file)
+            source = try String(contentsOfFile: path, encoding: .utf8)
+        } else if let args = options.string("args") {
+            source = args
+        } else if let positional = positionalText(options) {
+            source = positional
+        } else {
+            throw CLIError.usage("Use companion act --file ACTIONS.json or --args '[{...}]'.")
+        }
+        let parsed = try JSONSerialization.jsonObject(with: Data(source.utf8))
+        if let array = parsed as? [Any] {
+            return array
+        }
+        if let object = parsed as? [String: Any], let actions = object["actions"] as? [Any] {
+            return actions
+        }
+        throw CLIError.usage("Actions must be a JSON array or {\"actions\": [...]}.")
+    }
+
+    private static func waitUnlock(config: CompanionConfig, options: CommandOptions) async throws -> Int32 {
+        let total = try options.double("timeout", default: 120)
+        let deadline = Date().addingTimeInterval(total)
+        while true {
+            let response = try await CompanionControlClient.send(
+                CompanionCommand(cmd: "unlockStatus"),
+                config: config,
+                timeout: 15
+            )
+            let result = response.raw["result"] as? [String: Any] ?? [:]
+            let locked = result["locked"] as? Bool ?? true
+            if !locked {
+                if options.flags.contains("json") {
+                    let data = try JSONSerialization.data(withJSONObject: response.raw, options: [.prettyPrinted, .sortedKeys])
+                    writeStandardOutput(String(decoding: data, as: UTF8.self))
+                } else {
+                    writeStandardOutput("unlocked")
+                }
+                return 0
+            }
+            if Date() >= deadline {
+                throw CLIError.failure("timeout: phone still locked after \(Int(total))s")
+            }
+            try await Task.sleep(nanoseconds: 2 * 1_000_000_000)
+        }
+    }
+
+    private static func ping(config: CompanionConfig, options: CommandOptions) async throws -> Int32 {
+        var samples: [Double] = []
+        for _ in 0..<5 {
+            let started = Date()
+            let response = try await CompanionControlClient.send(
+                CompanionCommand(cmd: "ping"),
+                config: config,
+                timeout: 15
+            )
+            guard response.ok else { throw CLIError.failure(response.text) }
+            samples.append(Date().timeIntervalSince(started) * 1000)
+        }
+        let sorted = samples.sorted()
+        let median = sorted[sorted.count / 2]
+        if options.flags.contains("json") {
+            let payload: [String: Any] = ["samplesMs": samples, "medianMs": median]
+            let data = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys])
+            writeStandardOutput(String(decoding: data, as: UTF8.self))
+        } else {
+            let each = samples.map { String(format: "%.1f", $0) }.joined(separator: ", ")
+            writeStandardOutput("ping median \(String(format: "%.1f", median)) ms (samples: \(each))")
+        }
+        return 0
     }
 
     private static func selectorArgs(

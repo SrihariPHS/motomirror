@@ -13,7 +13,10 @@ import java.io.OutputStreamWriter
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
@@ -22,6 +25,11 @@ import javax.crypto.spec.SecretKeySpec
  * One outbound, challenge-authenticated TCP connection to the MotoMirror
  * relay. The phone dials out, so it works from any network the phone can
  * reach the relay from - no inbound port, no wireless debugging, no USB.
+ *
+ * Candidates (LAN, Tailscale, tunnel hostname) are raced in parallel:
+ * every address gets the same connect+auth attempt, the first authenticated
+ * connection wins and the losers are closed. Failover is silent and does
+ * not wait out one dead address at a time.
  */
 class RelayClient(
     private val context: Context,
@@ -30,12 +38,20 @@ class RelayClient(
 ) {
     enum class State { STOPPED, NOT_CONFIGURED, CONNECTING, CONNECTED, RETRYING }
 
+    enum class Transport(val label: String) {
+        LAN("LAN"), TAILSCALE("Tailscale"), TUNNEL("Tunnel"), UNKNOWN("offline")
+    }
+
     data class Status(
         val state: State,
         val detail: String = "",
         val retrySeconds: Int = 0,
         val host: String = "",
-        val port: Int = 0
+        val port: Int = 0,
+        val transport: Transport = Transport.UNKNOWN,
+        val connectMs: Long = 0,
+        val rttMs: Long = 0,
+        val wakeMs: Long = 0
     ) {
         val summary: String
             get() = when (state) {
@@ -48,6 +64,23 @@ class RelayClient(
             }
     }
 
+    data class Candidate(val host: String, val port: Int, val transport: Transport) {
+        val rank: Int get() = when (transport) {
+            Transport.LAN -> 0
+            Transport.TAILSCALE -> 1
+            Transport.TUNNEL -> 2
+            Transport.UNKNOWN -> 3
+        }
+    }
+
+    private data class Attempt(
+        val candidate: Candidate,
+        val socket: Socket,
+        val reader: BufferedReader,
+        val writer: BufferedWriter,
+        val connectMs: Long
+    )
+
     private val generation = GENERATION.incrementAndGet()
 
     @Volatile
@@ -56,12 +89,28 @@ class RelayClient(
     @Volatile
     private var socket: Socket? = null
 
+    /** Time this run (re)connected; 0 until it first succeeds. */
+    @Volatile
+    var connectedAtMs: Long = 0
+        private set
+
+    private val commandExecutor = java.util.concurrent.Executors.newCachedThreadPool { runnable ->
+        Thread(runnable, "motomirror-command-io").apply { isDaemon = true }
+    }
+
+    private val attemptSockets = Collections.synchronizedList(mutableListOf<Socket>())
     private var thread: Thread? = null
     private val waitLock = Object()
     private var retryRequested = false
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var discovered: Pair<String, Int>? = null
-    private var backoff = 1_000L
+
+    @Volatile private var liveTransport: Transport = Transport.UNKNOWN
+    @Volatile private var liveHost = ""
+    @Volatile private var livePort = 0
+    @Volatile private var liveConnectMs: Long = 0
+    @Volatile private var liveRttMs: Long = 0
+    @Volatile private var liveWakeMs: Long = 0
 
     fun start() {
         if (running) return
@@ -76,10 +125,7 @@ class RelayClient(
     fun stop() {
         running = false
         retryNow()
-        try {
-            socket?.close()
-        } catch (_: Exception) {
-        }
+        closeAllSockets()
         unregisterNetworkCallback()
         if (generation == GENERATION.get()) {
             latestStatus = Status(State.STOPPED)
@@ -98,6 +144,17 @@ class RelayClient(
         }
     }
 
+    private fun closeAllSockets() {
+        try {
+            socket?.close()
+        } catch (_: Exception) {
+        }
+        synchronized(attemptSockets) {
+            attemptSockets.forEach { try { it.close() } catch (_: Exception) {} }
+            attemptSockets.clear()
+        }
+    }
+
     private fun loop() {
         var backoff = 1_000L
         while (running) {
@@ -107,12 +164,11 @@ class RelayClient(
                 pause(3_000, State.NOT_CONFIGURED, "Enter the relay address and token")
                 continue
             }
-            // Try every known address: LAN at home, Tailscale anywhere.
             var candidates = candidateHosts()
             if (candidates.isEmpty()) {
                 publish(State.CONNECTING, "Looking for a relay on this network")
                 val found = discovered ?: RelayDiscovery.discover(context)?.also { discovered = it }
-                if (found != null) candidates = listOf(found)
+                if (found != null) candidates = listOf(candidate(found.first, found.second))
             }
             if (candidates.isEmpty()) {
                 publish(State.NOT_CONFIGURED, "Enter the relay address and token, or pair with a code")
@@ -120,55 +176,112 @@ class RelayClient(
                 continue
             }
             var lastFailure: String? = null
-            for ((host, port) in candidates) {
-                if (!running) break
+            var attempt: Attempt? = null
+            try {
+                attempt = connectRace(candidates, token)
+                serve(attempt)
+                backoff = 1_000L
+                lastFailure = null
+            } catch (error: Exception) {
+                lastFailure = "${error.message ?: error.javaClass.simpleName}"
+            } finally {
                 try {
-                    connectOnce(host, port, token)
-                    // Only returns when the service is stopping.
-                    backoff = 1_000L
-                    lastFailure = null
-                    break
-                } catch (error: Exception) {
-                    lastFailure = "${error.message ?: error.javaClass.simpleName} ($host:$port)"
-                } finally {
-                    try {
-                        socket?.close()
-                    } catch (_: Exception) {
-                    }
-                    socket = null
+                    attempt?.socket?.close()
+                } catch (_: Exception) {
                 }
+                socket = null
             }
             if (running && lastFailure != null) {
-                val seconds = (backoff / 1000).toInt()
+                // Exponential backoff with jitter, so a fleet of retries does
+                // not hammer the relay in lockstep after an outage.
+                val waitMs = (backoff * (0.8 + Math.random() * 0.4)).toLong().coerceAtLeast(200)
+                val seconds = (waitMs / 1000).toInt()
                 publish(State.RETRYING, lastFailure, seconds)
-                pause(backoff, State.RETRYING, lastFailure)
+                pause(waitMs, State.RETRYING, lastFailure)
                 backoff = (backoff * 2).coerceAtMost(120_000)
             }
         }
         if (generation == GENERATION.get()) latestStatus = Status(State.STOPPED)
     }
 
+    private fun candidate(host: String, port: Int) = Candidate(host, port, classify(host))
+
+    /** LAN private ranges first, then Tailscale CGNAT, then anything else (tunnel/public). */
+    private fun classify(host: String): Transport {
+        val clean = host.trim().removeSurrounding("[", "]").substringBefore("%")
+        if (clean == "localhost") return Transport.LAN
+        val parts = clean.split(".")
+        if (parts.size == 4 && parts.all { it.toIntOrNull() != null }) {
+            val a = parts[0].toInt(); val b = parts[1].toInt()
+            if (a == 100 && b in 64..127) return Transport.TAILSCALE
+            if (a == 192 && b == 168) return Transport.LAN
+            if (a == 10) return Transport.LAN
+            if (a == 172 && b in 16..31) return Transport.LAN
+            return Transport.TUNNEL
+        }
+        return Transport.TUNNEL
+    }
+
     /** Relay host may hold several addresses, separated by comma, semicolon or space. */
-    private fun candidateHosts(): List<Pair<String, Int>> {
+    private fun candidateHosts(): List<Candidate> {
         val hosts = settings.relayHost
             .split(',', ';', ' ')
             .map { it.trim() }
             .filter { it.isNotEmpty() }
-        val list = hosts.map { it to settings.relayPort }.toMutableList()
+        val list = hosts.map { candidate(it, settings.relayPort) }.toMutableList()
         val found = discovered
-        if (found != null && list.none { it.first == found.first && it.second == found.second }) {
-            list.add(found)
+        if (found != null && list.none { it.host == found.first && it.port == found.second }) {
+            list.add(candidate(found.first, found.second))
         }
-        return list
+        return list.sortedBy { it.rank }
     }
 
-    private fun connectOnce(host: String, port: Int, token: String) {
-        publish(State.CONNECTING, "Connecting to $host:$port", host = host, port = port)
+    /** Races every candidate; the first authenticated connection wins. */
+    private fun connectRace(candidates: List<Candidate>, token: String): Attempt {
+        val outcomes = LinkedBlockingQueue<Any>()
+        for (candidate in candidates) {
+            Thread({
+                try {
+                    outcomes.put(attempt(candidate, token))
+                } catch (error: Exception) {
+                    outcomes.put("${error.message ?: error.javaClass.simpleName} (${candidate.host}:${candidate.port})")
+                }
+            }, "motomirror-connect").apply { isDaemon = true; start() }
+        }
+        val deadline = System.currentTimeMillis() + 8_000
+        var failures = 0
+        var firstFailure = ""
+        while (running && System.currentTimeMillis() < deadline) {
+            val left = deadline - System.currentTimeMillis()
+            if (left <= 0) break
+            val outcome = outcomes.poll(left, TimeUnit.MILLISECONDS) ?: break
+            if (outcome is Attempt) {
+                synchronized(attemptSockets) {
+                    attemptSockets.filter { it !== outcome.socket }
+                        .forEach { try { it.close() } catch (_: Exception) {} }
+                }
+                return outcome
+            }
+            failures++
+            if (firstFailure.isEmpty()) firstFailure = outcome.toString()
+            if (failures >= candidates.size) break
+        }
+        synchronized(attemptSockets) {
+            attemptSockets.forEach { try { it.close() } catch (_: Exception) {} }
+        }
+        throw IOException(firstFailure.ifEmpty { "all relay addresses failed" })
+    }
+
+    private fun attempt(candidate: Candidate, token: String): Attempt {
+        publish(State.CONNECTING, "Connecting to ${candidate.host}:${candidate.port}",
+            host = candidate.host, port = candidate.port)
+        val started = System.currentTimeMillis()
         val connection = Socket()
+        attemptSockets.add(connection)
         socket = connection
         connection.tcpNoDelay = true
-        connection.connect(InetSocketAddress(host, port), 8_000)
-        connection.soTimeout = 45_000
+        connection.connect(InetSocketAddress(candidate.host, candidate.port), 3_000)
+        connection.soTimeout = 4_000
         val reader = BufferedReader(InputStreamReader(connection.getInputStream()))
         val writer = BufferedWriter(OutputStreamWriter(connection.getOutputStream()))
 
@@ -190,20 +303,56 @@ class RelayClient(
         if (welcome.optString("type") != "welcome") {
             throw IOException(welcome.optString("error", "relay rejected this phone"))
         }
-        backoff = 1_000L
-        publish(State.CONNECTED, "Connected", host = host, port = port)
+        return Attempt(candidate, connection, reader, writer, System.currentTimeMillis() - started)
+    }
+
+    private fun serve(connection: Attempt) {
+        socket = connection.socket
+        connection.socket.soTimeout = 15_000
+        liveTransport = connection.candidate.transport
+        liveHost = connection.candidate.host
+        livePort = connection.candidate.port
+        liveConnectMs = connection.connectMs
+        connectedAtMs = System.currentTimeMillis()
+        // Push-wake metric: the messaging service stamps pendingWakeAtMs when
+        // a push arrives; the delta to a successful connect is the number
+        // STATUS.md reports.
+        val wakeAt = settings.pendingWakeAtMs
+        if (wakeAt > 0) {
+            liveWakeMs = maxOf(0, connectedAtMs - wakeAt)
+            settings.lastWakeMs = liveWakeMs
+            settings.pendingWakeAtMs = 0
+        }
+        publish(State.CONNECTED, "Connected", host = liveHost, port = livePort)
+        val reader = connection.reader
+        val writer = connection.writer
         while (running) {
             val line = try {
                 reader.readLine()
             } catch (_: SocketTimeoutException) {
-                send(writer, JSONObject().put("type", "ping"))
+                send(writer, JSONObject().put("type", "ping").put("ts", System.currentTimeMillis()))
                 continue
             } ?: break
             val message = JSONObject(line)
             when (message.optString("type")) {
-                "command" -> send(writer, dispatcher.handle(message))
-                "ping" -> send(writer, JSONObject().put("type", "pong"))
-                "pong" -> Unit
+                // Async: an unlock waits minutes on a human and must not
+                // block the read loop (status/snapshot/ping stay live).
+                // Replies carry command ids, so out-of-order is fine; the
+                // dispatcher still serializes actual execution.
+                "command" -> commandExecutor.execute {
+                    if (running) send(writer, dispatcher.handle(message))
+                }
+                "ping" -> {
+                    val pong = JSONObject().put("type", "pong")
+                    if (message.has("ts")) pong.put("ts", message.getLong("ts"))
+                    send(writer, pong)
+                }
+                "pong" -> {
+                    if (message.has("ts")) {
+                        liveRttMs = maxOf(0, System.currentTimeMillis() - message.getLong("ts"))
+                        publish(State.CONNECTED, "Connected", host = liveHost, port = livePort)
+                    }
+                }
             }
         }
         throw IOException("relay connection ended")
@@ -214,7 +363,7 @@ class RelayClient(
         if (PhoneAccessibilityService.isRunning()) {
             capabilities += listOf("click", "scroll", "screenshot", "unlock")
         }
-        return JSONObject()
+        val message = JSONObject()
             .put("type", "hello")
             .put("role", "phone")
             .put("nonce", clientNonce)
@@ -229,6 +378,9 @@ class RelayClient(
                     .put("accessibility", PhoneAccessibilityService.isRunning())
             )
             .put("capabilities", org.json.JSONArray(capabilities))
+        val pushToken = settings.pushToken
+        if (pushToken.isNotEmpty()) message.put("pushToken", pushToken)
+        return message
     }
 
     /** HMAC-SHA256 over the fresh server nonce, our nonce, and our role. */
@@ -271,11 +423,25 @@ class RelayClient(
         state: State,
         detail: String = "",
         retrySeconds: Int = 0,
-        host: String = "",
-        port: Int = 0
+        host: String = liveHost,
+        port: Int = livePort
     ) {
         if (generation == GENERATION.get()) {
-            latestStatus = Status(state, detail, retrySeconds, host, port)
+            latestStatus = Status(
+                state = state,
+                detail = detail,
+                retrySeconds = retrySeconds,
+                host = if (host.isNotEmpty()) host else liveHost,
+                port = if (port != 0) port else livePort,
+                transport = when {
+                    state == State.CONNECTED -> liveTransport
+                    host.isNotEmpty() -> classify(host)
+                    else -> liveTransport
+                },
+                connectMs = liveConnectMs,
+                rttMs = liveRttMs,
+                wakeMs = liveWakeMs
+            )
         }
     }
 
@@ -318,5 +484,26 @@ class RelayClient(
         @Volatile
         var latestStatus: Status = Status(State.STOPPED)
             private set
+
+        fun classifyHost(host: String): String = when (
+            host.trim().removeSurrounding("[", "]").substringBefore("%")
+        ) {
+            "localhost" -> Transport.LAN.label
+            else -> {
+                val parts = host.trim().removeSurrounding("[", "]").substringBefore("%").split(".")
+                if (parts.size == 4 && parts.all { it.toIntOrNull() != null }) {
+                    val a = parts[0].toInt(); val b = parts[1].toInt()
+                    when {
+                        a == 100 && b in 64..127 -> Transport.TAILSCALE.label
+                        a == 192 && b == 168 -> Transport.LAN.label
+                        a == 10 -> Transport.LAN.label
+                        a == 172 && b in 16..31 -> Transport.LAN.label
+                        else -> Transport.TUNNEL.label
+                    }
+                } else {
+                    Transport.TUNNEL.label
+                }
+            }
+        }
     }
 }

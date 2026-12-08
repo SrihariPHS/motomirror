@@ -29,20 +29,34 @@ class CommandDispatcher(private val context: Context) {
     private var lastNodes: List<JSONObject> = emptyList()
     private var wakeLock: PowerManager.WakeLock? = null
 
+    companion object {
+        /** Last time any command ran; the service uses it for idle shutdown. */
+        @Volatile
+        var lastCommandAtMs: Long = System.currentTimeMillis()
+    }
+
     // One worker keeps commands serialized; the deadline keeps a hung native
     // call from wedging the relay (the worker finishes it in the background).
     private val worker = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "motomirror-command").apply { isDaemon = true }
     }
 
+    // Unlock waits on a human for up to minutes; it must not occupy the
+    // command worker, or unlockStatus/snapshot would queue behind the prompt.
+    private val unlockWorker = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "motomirror-unlock").apply { isDaemon = true }
+    }
+
     fun handle(request: JSONObject): JSONObject {
+        lastCommandAtMs = System.currentTimeMillis()
         val id = request.optString("id")
         val command = request.optString("cmd")
         val arguments = request.optJSONObject("args") ?: JSONObject()
         val response = JSONObject().put("id", id).put("type", "result")
-        val future = worker.submit<Any> { execute(command, arguments) }
+        val executor = if (command == "unlock" || command == "unlockRequest") unlockWorker else worker
+        val future = executor.submit<Any> { execute(command, arguments) }
         return try {
-            val result = future.get(timeoutMillis(command), TimeUnit.MILLISECONDS)
+            val result = future.get(timeoutMillis(command, arguments), TimeUnit.MILLISECONDS)
             response.put("ok", true).put("result", result)
         } catch (_: TimeoutException) {
             response.put("ok", false).put("error", "timed out (native call still running)")
@@ -57,8 +71,12 @@ class CommandDispatcher(private val context: Context) {
         }
     }
 
-    private fun timeoutMillis(command: String): Long = when (command) {
-        "wait" -> 60_000
+    private fun timeoutMillis(command: String, args: JSONObject): Long = when (command) {
+        // Unlock waits on a human: outlive the prompt by a grace margin.
+        "unlock" -> (args.optInt("timeoutSeconds", args.optInt("timeout", 120))
+            .coerceIn(10, 600) + 15) * 1000L
+        "act" -> 130_000
+        "wait" -> (args.optLong("timeout", 15).coerceIn(1, 300) + 10) * 1000L
         "snapshot", "screenshot" -> 20_000
         "swipe", "longPress", "pinch", "tap", "click", "type", "paste", "focus" -> 15_000
         else -> 10_000
@@ -87,7 +105,9 @@ class CommandDispatcher(private val context: Context) {
                 lastNodes = nodes
                 val numbered = JSONArray()
                 nodes.forEachIndexed { index, node ->
-                    numbered.put(JSONObject(node.toString()).put("index", index))
+                    // index for compatibility; eid ("e12") is the stable-ish
+                    // handle agents should quote back within a snapshot.
+                    numbered.put(JSONObject(node.toString()).put("index", index).put("eid", "e${index + 1}"))
                 }
                 snapshot.put("nodes", numbered).put("elementCount", nodes.size)
             }
@@ -247,32 +267,9 @@ class CommandDispatcher(private val context: Context) {
             )
             "launch" -> launch(args.optString("package"))
             "openUrl", "open" -> openUrl(args.optString("url"))
-            "unlock" -> {
-                if (!SettingsStore(context).allowUnlock) {
-                    throw IllegalStateException(
-                        "Unlocking is disabled in the companion app. The user can allow it there."
-                    )
-                }
-                val keyguard = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
-                val locked = keyguard.isKeyguardLocked
-                if (locked) {
-                    context.startActivity(
-                        Intent(context, UnlockActivity::class.java)
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    )
-                }
-                JSONObject()
-                    .put("wasLocked", locked)
-                    .put("secure", keyguard.isDeviceSecure)
-                    .put(
-                        "consent",
-                        if (keyguard.isDeviceSecure) {
-                            "The user must dismiss the lock themselves; the agent never sees the credential."
-                        } else {
-                            "Dismissed the non-secure keyguard."
-                        }
-                    )
-            }
+            "unlock", "unlockRequest" -> unlock(args)
+            "unlockStatus" -> unlockStatus()
+            "act" -> act(args)
             "keepAwake", "awake" -> {
                 val power = context.getSystemService(Context.POWER_SERVICE) as PowerManager
                 val seconds = args.optLong("seconds", 600).coerceIn(30, 3600)
@@ -289,6 +286,183 @@ class CommandDispatcher(private val context: Context) {
             "ping" -> JSONObject().put("pong", System.currentTimeMillis())
             else -> throw IllegalArgumentException("Unknown command: $command")
         }
+    }
+
+    // MARK: - Unlock consent
+
+    private fun unlock(args: JSONObject): JSONObject {
+        val consent = ConsentStore(context)
+        val keyguard = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        if (!SettingsStore(context).allowUnlock) {
+            consent.record("disabled", "unlock request while requests are disabled")
+            throw IllegalStateException(
+                "denied: unlock requests are disabled in the companion app " +
+                    "(Allow agents to request unlock is off)"
+            )
+        }
+        val reason = args.optString("reason", "MotoMirror agent").takeIf { it.isNotEmpty() }
+            ?: "MotoMirror agent"
+        val timeoutSeconds = args.optInt("timeoutSeconds", args.optInt("timeout", 120))
+            .coerceIn(10, 600)
+        val grantMinutes = args.optInt("grantMinutes", 30).coerceIn(1, 24 * 60)
+        if (!keyguard.isKeyguardLocked) {
+            consent.record("already-unlocked", "device was not locked")
+            return JSONObject()
+                .put("unlocked", true)
+                .put("state", "already-unlocked")
+                .put("wasLocked", false)
+                .put("secure", keyguard.isDeviceSecure)
+                .put("grantActive", consent.grantActive())
+                .put("grantUntilMs", consent.grantUntilMs)
+        }
+        // Logs an "expired" entry as a side effect when a stale grant lapses.
+        val grantActive = consent.grantActive()
+        consent.record(
+            "requested",
+            "$reason (${if (grantActive) "active grant" else "awaiting consent"})",
+            if (grantActive) consent.grantMinutes else grantMinutes
+        )
+        UnlockManager.begin()
+        context.startActivity(
+            Intent(context, UnlockActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                .putExtra(UnlockActivity.EXTRA_REASON, reason)
+                .putExtra(UnlockActivity.EXTRA_GRANT_MINUTES, grantMinutes)
+                .putExtra(UnlockActivity.EXTRA_TIMEOUT_SECONDS, timeoutSeconds)
+                .putExtra(UnlockActivity.EXTRA_CONSENT_GRANTED, grantActive)
+        )
+        // +2s grace so the activity's own timeout outcome wins the race
+        // and is the single audit entry.
+        val deadline = System.currentTimeMillis() + (timeoutSeconds + 2) * 1000L
+        val result = UnlockManager.await(deadline) {
+            if (!keyguard.isKeyguardLocked) {
+                consent.record("unlocked", "poll: keyguard no longer locked")
+                UnlockManager.Result(UnlockManager.Outcome.UNLOCKED, "unlocked on device")
+            } else {
+                null
+            }
+        }
+        return when (result?.outcome) {
+            UnlockManager.Outcome.UNLOCKED -> JSONObject()
+                .put("unlocked", true)
+                .put("state", "unlocked")
+                .put("wasLocked", true)
+                .put("secure", keyguard.isDeviceSecure)
+                .put("detail", result.detail)
+                .put("grantActive", consent.grantActive())
+                .put("grantUntilMs", consent.grantUntilMs)
+                .put(
+                    "consent",
+                    "User authenticated to Android directly; no credential was seen or stored."
+                )
+            UnlockManager.Outcome.DENIED ->
+                throw IllegalStateException("denied: ${result.detail}")
+            else -> {
+                // The activity already logged its own timeout when it fired;
+                // only log here when the deadline passed with no outcome at all.
+                if (result == null) {
+                    consent.record("timeout", "no outcome within ${timeoutSeconds}s (command deadline)")
+                }
+                throw IllegalStateException(
+                    "timeout: user did not respond to the unlock request within ${timeoutSeconds}s"
+                )
+            }
+        }
+    }
+
+    private fun unlockStatus(): JSONObject {
+        val consent = ConsentStore(context)
+        val keyguard = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        val events = consent.events()
+        val recent = JSONArray()
+        for (index in maxOf(0, events.length() - 10) until events.length()) {
+            recent.put(events.optJSONObject(index))
+        }
+        return JSONObject()
+            .put("locked", keyguard.isKeyguardLocked)
+            .put("secure", keyguard.isDeviceSecure)
+            .put("screenOn", (context.getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive)
+            .put("allowUnlock", SettingsStore(context).allowUnlock)
+            .put("grantActive", consent.grantActive())
+            .put("grantUntilMs", consent.grantUntilMs)
+            .put("grantMinutes", consent.grantMinutes)
+            .put("promptPending", UnlockManager.awaiting)
+            .put("events", recent)
+    }
+
+    // MARK: - Batched actions
+
+    /**
+     * Runs a predictable batch on the worker in one round trip, then takes a
+     * fresh snapshot and reports what changed. Stops at the first failure.
+     */
+    private fun act(args: JSONObject): JSONObject {
+        val actions = args.optJSONArray("actions")
+            ?: throw IllegalArgumentException("actions array is required")
+        val before = screenSummary()
+        val results = JSONArray()
+        var failure: String? = null
+        for (position in 0 until actions.length()) {
+            val spec = actions.getJSONObject(position)
+            val cmd = spec.optString("cmd")
+            if (cmd == "act") {
+                results.put(JSONObject().put("cmd", cmd).put("ok", false).put("error", "nested act"))
+                failure = "nested act at position $position"
+                break
+            }
+            val nested = spec.optJSONObject("args") ?: JSONObject().apply {
+                val keys = spec.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    if (key != "cmd") put(key, spec.get(key))
+                }
+            }
+            try {
+                val outcome = execute(cmd, nested)
+                results.put(JSONObject().put("cmd", cmd).put("ok", true).put("result", outcome))
+            } catch (error: Exception) {
+                val message = error.message ?: error.javaClass.simpleName
+                results.put(JSONObject().put("cmd", cmd).put("ok", false).put("error", message))
+                failure = "$cmd: $message"
+                break
+            }
+        }
+        val after = screenSummary()
+        val changed = JSONObject()
+            .put("packageBefore", before?.first ?: JSONObject.NULL)
+            .put("packageAfter", after?.first ?: JSONObject.NULL)
+            .put("elementsBefore", before?.second?.size ?: JSONObject.NULL)
+            .put("elementsAfter", after?.second?.size ?: JSONObject.NULL)
+        if (before != null && after != null) {
+            val added = (after.second - before.second.toSet()).take(5)
+            val removed = (before.second - after.second.toSet()).take(5)
+            changed.put("added", JSONArray(added)).put("removed", JSONArray(removed))
+            val parts = ArrayList<String>()
+            if (before.first != after.first) parts.add("app ${before.first} -> ${after.first}")
+            if (added.isNotEmpty()) parts.add("appeared: ${added.joinToString(" | ")}")
+            if (removed.isNotEmpty()) parts.add("gone: ${removed.joinToString(" | ")}")
+            if (parts.isEmpty()) parts.add("no visible change")
+            changed.put("summary", parts.joinToString("; "))
+        }
+        return JSONObject()
+            .put("results", results)
+            .put("executed", (0 until results.length()).count { results.getJSONObject(it).optBoolean("ok") })
+            .put("failed", failure != null)
+            .put("error", failure ?: JSONObject.NULL)
+            .put("changed", changed)
+    }
+
+    /** (package, distilled labels) for change reports; null without a11y. */
+    private fun screenSummary(): Pair<String?, List<String>>? {
+        val service = PhoneAccessibilityService.instance ?: return null
+        val snapshot = service.snapshot(400)
+        val raw = snapshot.optJSONArray("nodes") ?: JSONArray()
+        val parsed = (0 until raw.length()).map { raw.getJSONObject(it) }
+        val labels = distill(parsed, 400).map { node ->
+            node.optString("text").ifEmpty { node.optString("desc") }
+                .ifEmpty { node.optString("id") }
+        }.filter { it.isNotEmpty() }
+        return (snapshot.optString("package").takeIf { it.isNotEmpty() }) to labels
     }
 
     // MARK: - Targets
@@ -309,6 +483,18 @@ class CommandDispatcher(private val context: Context) {
                 args.optDouble("x").toFloat(),
                 args.optDouble("y").toFloat(),
                 "${args.optDouble("x")},${args.optDouble("y")}"
+            )
+        }
+        val eid = args.optString("eid").ifEmpty { args.optString("elementId") }
+        if (eid.isNotEmpty()) {
+            val index = eid.removePrefix("e").removePrefix("E").toIntOrNull()?.minus(1)
+                ?: throw IllegalArgumentException("Bad element id $eid (want e12)")
+            val node = lastNodes.firstOrNull { it.optInt("index") == index }
+                ?: throw IllegalArgumentException("No element $eid; take a snapshot first.")
+            return Target(
+                node.optDouble("x").toFloat() + node.optInt("w") / 2f,
+                node.optDouble("y").toFloat() + node.optInt("h") / 2f,
+                "$eid ${node.optString("text").ifEmpty { node.optString("desc") }}"
             )
         }
         if (args.has("index")) {
@@ -383,6 +569,15 @@ class CommandDispatcher(private val context: Context) {
             .put("accessibility", PhoneAccessibilityService.isRunning())
             .put("notificationListener", PhoneNotificationListener.instance != null)
             .put("screenOn", power.isInteractive)
+            .put("locked", (context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked)
+            .put("secure", (context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isDeviceSecure)
+            .put("unlockGrantActive", ConsentStore(context).grantActive())
+            .put("transport", RelayClient.latestStatus.transport)
+            .put("relayHost", RelayClient.latestStatus.host)
+            .put("relayPort", RelayClient.latestStatus.port)
+            .put("connectMs", RelayClient.latestStatus.connectMs)
+            .put("rttMs", RelayClient.latestStatus.rttMs)
+            .put("pushWakeMs", RelayClient.latestStatus.wakeMs)
             .put("battery", battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY))
             .put("charging", battery.isCharging)
             .put(

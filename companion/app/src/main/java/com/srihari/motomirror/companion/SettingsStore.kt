@@ -33,6 +33,21 @@ class SettingsStore(context: Context) {
         get() = prefs.getBoolean("wantsConnection", true)
         set(value) { prefs.edit().putBoolean("wantsConnection", value).apply() }
 
+    /// FCM registration token, empty until Firebase is configured on the phone.
+    var pushToken: String
+        get() = prefs.getString("pushToken", "") ?: ""
+        set(value) { prefs.edit().putString("pushToken", value.trim()).apply() }
+
+    /// Wall-clock time the last wake push arrived; RelayClient turns the
+    /// successful reconnect into a push-to-connected measurement.
+    var pendingWakeAtMs: Long
+        get() = prefs.getLong("pendingWakeAtMs", 0)
+        set(value) { prefs.edit().putLong("pendingWakeAtMs", value).apply() }
+
+    var lastWakeMs: Long
+        get() = prefs.getLong("lastWakeMs", 0)
+        set(value) { prefs.edit().putLong("lastWakeMs", value).apply() }
+
     /// A token is enough to start: the relay host can be discovered over Bonjour.
     fun isConfigured(): Boolean = token.isNotEmpty()
 }
