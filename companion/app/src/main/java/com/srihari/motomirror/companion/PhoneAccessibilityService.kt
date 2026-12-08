@@ -61,8 +61,11 @@ class PhoneAccessibilityService : AccessibilityService() {
         while (stack.isNotEmpty() && nodes.length() < maxNodes && scanned < 3000) {
             val (node, depth) = stack.removeLast()
             scanned++
-            val text = node.text?.toString()?.trim().orEmpty()
-            val desc = node.contentDescription?.toString()?.trim().orEmpty()
+            // Never expose a password field's contents to the agent. The lock
+            // screen PIN, app passwords and one-time codes all set isPassword.
+            val password = node.isPassword
+            val text = if (password) "" else node.text?.toString()?.trim().orEmpty()
+            val desc = if (password) "" else node.contentDescription?.toString()?.trim().orEmpty()
             val id = node.viewIdResourceName.orEmpty()
             val hint = if (Build.VERSION.SDK_INT >= 26) node.hintText?.toString()?.trim().orEmpty() else ""
             val cls = node.className?.toString().orEmpty()
@@ -72,24 +75,24 @@ class PhoneAccessibilityService : AccessibilityService() {
                 val rect = Rect()
                 node.getBoundsInScreen(rect)
                 if (rect.width() > 0 && rect.height() > 0) {
-                    nodes.put(
-                        JSONObject()
-                            .put("text", text)
-                            .put("desc", desc)
-                            .put("id", id)
-                            .put("hint", hint)
-                            .put("class", cls)
-                            .put("x", rect.left)
-                            .put("y", rect.top)
-                            .put("w", rect.width())
-                            .put("h", rect.height())
-                            .put("clickable", node.isClickable)
-                            .put("enabled", node.isEnabled)
-                            .put("editable", node.isEditable)
-                            .put("focused", node.isFocused)
-                            .put("scrollable", node.isScrollable)
-                            .put("depth", depth)
-                    )
+                    val entry = JSONObject()
+                        .put("class", cls)
+                        .put("x", rect.left)
+                        .put("y", rect.top)
+                        .put("w", rect.width())
+                        .put("h", rect.height())
+                        .put("clickable", node.isClickable)
+                        .put("enabled", node.isEnabled)
+                        .put("editable", node.isEditable)
+                        .put("focused", node.isFocused)
+                        .put("scrollable", node.isScrollable)
+                        .put("depth", depth)
+                    if (text.isNotEmpty()) entry.put("text", text)
+                    if (desc.isNotEmpty()) entry.put("desc", desc)
+                    if (id.isNotEmpty()) entry.put("id", id)
+                    if (hint.isNotEmpty()) entry.put("hint", hint)
+                    if (password) entry.put("password", true)
+                    nodes.put(entry)
                 }
             }
             for (index in node.childCount - 1 downTo 0) {

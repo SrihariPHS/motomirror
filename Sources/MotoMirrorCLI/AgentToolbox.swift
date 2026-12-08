@@ -67,6 +67,8 @@ actor AgentToolbox {
             AgentToolSpec(name: "companion_key", description: "Global action through the companion app: back, home, recents, notifications, quickSettings, lock, screenshot.", inputSchema: schema([("action", ["type": "string"])], required: ["action"])),
             AgentToolSpec(name: "companion_screenshot", description: "Screenshot through the companion app, returned as PNG.", inputSchema: schema([("path", ["type": "string"])])),
             AgentToolSpec(name: "companion_notifications", description: "Notifications read by the companion app.", inputSchema: schema([])),
+            AgentToolSpec(name: "companion_unlock", description: "Ask the phone to show its unlock screen. On a secure lock the user enters the credential; the agent never sees it.", inputSchema: schema([])),
+            AgentToolSpec(name: "companion_keep_awake", description: "Hold a partial wake lock so the relay stays reachable while the agent works.", inputSchema: schema([("seconds", ["type": "integer"])])),
             AgentToolSpec(name: "input_text", description: "Type text into the focused field.", inputSchema: schema([("serial", serial), ("text", ["type": "string"])], required: ["text"])),
             AgentToolSpec(name: "input_key", description: "Send an Android key event name.", inputSchema: schema([("serial", serial), ("key", ["type": "string"])], required: ["key"])),
             AgentToolSpec(name: "swipe", description: "Swipe between two points.", inputSchema: schema([("serial", serial), ("x1", ["type": "integer"]), ("y1", ["type": "integer"]), ("x2", ["type": "integer"]), ("y2", ["type": "integer"]), ("durationMS", ["type": "integer"])], required: ["x1", "y1", "x2", "y2"])),
@@ -261,6 +263,12 @@ actor AgentToolbox {
                 )
             case "companion_notifications":
                 return .init(text: try await companion("notifications", [:]).text)
+            case "companion_unlock":
+                return .init(text: try await companion("unlock", [:]).text)
+            case "companion_keep_awake":
+                return .init(text: try await companion("keepAwake", [
+                    "seconds": argumentInt("seconds", arguments) ?? 600
+                ]).text)
             case "input_text":
                 try await actions.inputText(serial: serial, text: try requiredString("text", arguments))
                 return .init(text: "Typed text")

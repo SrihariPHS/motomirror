@@ -15,6 +15,29 @@ needs no inbound port, and the Mac never needs to be on the phone's network.
 Every connection is authenticated with the pairing token using a nonce
 challenge and HMAC-SHA256: the token itself never crosses the wire.
 
+## Pairing
+
+The relay prints a one-time 6-digit **pairing code** next to the token. In the
+app, type the code and press **Pair with code**: it finds the relay over
+Bonjour (or uses the address already in the host field) and redeems the code
+for the token. No host, port, or token typing. The code is invalidated after
+one successful pair; restart the relay to get a new one.
+
+Authentication itself is challenge-response (HMAC-SHA256), so the token is
+never sent over the wire.
+
+## Unlocking, with consent
+
+An agent can ask the phone to unlock with `motomirrorctl companion unlock` (or
+the `companion_unlock` MCP tool). On a secure lock this only brings up the
+system's own PIN/pattern/biometric prompt: **the user unlocks, the agent never
+sees the credential**. Password fields are redacted from every snapshot, and
+the app has an **Allow agents to request unlock** switch for consent. The
+companion command also returns whether the device is secure and was locked.
+
+`motomirrorctl companion awake --seconds 600` holds a partial wake lock while
+an agent works, and `companion release` drops it.
+
 ## Same Wi-Fi (default)
 
 1. Start the relay. `motomirrorctl companion serve` prints an address and a
@@ -26,9 +49,10 @@ challenge and HMAC-SHA256: the token itself never crosses the wire.
    ```
 
 2. Install `companion/app/build/outputs/apk/debug/app-debug.apk` on the phone.
-3. Open **MotoMirror Companion**, press **Discover relay on this network**
-   (Bonjour, `_motomirror._tcp`) or type the address and token.
-4. Enable the accessibility service and press **Save and connect**.
+3. Open **MotoMirror Companion**. The status card shows the connection, your
+   Tailscale address, and which permissions are missing.
+4. Enter the pairing code and press **Pair with code** (or type the host,
+   port and token under **Relay**), then enable the accessibility service.
 5. From the Mac: `motomirrorctl companion status`.
 
 ## Anywhere access with Tailscale

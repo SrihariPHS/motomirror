@@ -23,6 +23,16 @@ class SettingsStore(context: Context) {
         get() = prefs.getBoolean("autoStart", true)
         set(value) { prefs.edit().putBoolean("autoStart", value).apply() }
 
+    /// Consent gate: agents may only ask the lock screen to come up when this is on.
+    var allowUnlock: Boolean
+        get() = prefs.getBoolean("allowUnlock", true)
+        set(value) { prefs.edit().putBoolean("allowUnlock", value).apply() }
+
+    /// False after the user presses Disconnect, so the activity does not reconnect behind their back.
+    var wantsConnection: Boolean
+        get() = prefs.getBoolean("wantsConnection", true)
+        set(value) { prefs.edit().putBoolean("wantsConnection", value).apply() }
+
     /// A token is enough to start: the relay host can be discovered over Bonjour.
     fun isConfigured(): Boolean = token.isNotEmpty()
 }

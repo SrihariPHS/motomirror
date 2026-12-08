@@ -1,5 +1,6 @@
 package com.srihari.motomirror.companion
 
+import android.app.KeyguardManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -22,6 +23,7 @@ import java.io.ByteArrayOutputStream
  */
 class CommandDispatcher(private val context: Context) {
     private var lastNodes: List<JSONObject> = emptyList()
+    private var wakeLock: PowerManager.WakeLock? = null
 
     fun handle(request: JSONObject): JSONObject {
         val id = request.optString("id")
@@ -219,6 +221,45 @@ class CommandDispatcher(private val context: Context) {
             )
             "launch" -> launch(args.optString("package"))
             "openUrl", "open" -> openUrl(args.optString("url"))
+            "unlock" -> {
+                if (!SettingsStore(context).allowUnlock) {
+                    throw IllegalStateException(
+                        "Unlocking is disabled in the companion app. The user can allow it there."
+                    )
+                }
+                val keyguard = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+                val locked = keyguard.isKeyguardLocked
+                if (locked) {
+                    context.startActivity(
+                        Intent(context, UnlockActivity::class.java)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                }
+                JSONObject()
+                    .put("wasLocked", locked)
+                    .put("secure", keyguard.isDeviceSecure)
+                    .put(
+                        "consent",
+                        if (keyguard.isDeviceSecure) {
+                            "The user must dismiss the lock themselves; the agent never sees the credential."
+                        } else {
+                            "Dismissed the non-secure keyguard."
+                        }
+                    )
+            }
+            "keepAwake", "awake" -> {
+                val power = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+                val seconds = args.optLong("seconds", 600).coerceIn(30, 3600)
+                wakeLock?.let { if (it.isHeld) it.release() }
+                wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "motomirror:agent")
+                    .apply { acquire(seconds * 1000) }
+                JSONObject().put("held", true).put("seconds", seconds)
+            }
+            "releaseAwake" -> {
+                wakeLock?.let { if (it.isHeld) it.release() }
+                wakeLock = null
+                JSONObject().put("held", false)
+            }
             "ping" -> JSONObject().put("pong", System.currentTimeMillis())
             else -> throw IllegalArgumentException("Unknown command: $command")
         }

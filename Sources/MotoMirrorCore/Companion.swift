@@ -159,6 +159,7 @@ public final class CompanionRelay {
         var pendingDevice: [String: Any]?
         var clientNonce: String?
         var serverNonce: String?
+        var pairAttempts = 0
 
         init(connection: NWConnection) {
             self.connection = connection
@@ -167,6 +168,7 @@ public final class CompanionRelay {
 
     private let port: UInt16
     private let token: String
+    private var pairingCode: String?
     private let log: Log
     private let queue = DispatchQueue(label: "motomirror.companion.relay")
     private var listener: NWListener?
@@ -175,9 +177,15 @@ public final class CompanionRelay {
     private var controls: [ObjectIdentifier: Peer] = [:]
     private var pending: [String: Peer] = [:]
 
-    public init(port: UInt16, token: String, log: @escaping Log = { _ in }) {
+    public init(
+        port: UInt16,
+        token: String,
+        pairingCode: String? = nil,
+        log: @escaping Log = { _ in }
+    ) {
         self.port = port
         self.token = token
+        self.pairingCode = pairingCode
         self.log = log
     }
 
@@ -275,6 +283,7 @@ public final class CompanionRelay {
             switch type {
             case "hello": hello(message, from: peer)
             case "auth": authenticate(message, from: peer)
+            case "pair": pair(message, from: peer)
             default:
                 send(["type": "error", "error": "Say hello first"], to: peer)
                 close(peer)
@@ -375,6 +384,26 @@ public final class CompanionRelay {
             log("Control client connected")
         }
         send(["type": "welcome", "role": role], to: peer)
+    }
+
+    /// One short code pairs a phone without typing a host, port, or token.
+    /// The relay only offers this until the code is used or too many tries fail.
+    private func pair(_ message: [String: Any], from peer: Peer) {
+        guard let pairingCode, !pairingCode.isEmpty else {
+            send(["type": "pairError", "error": "Pairing is not enabled on this relay."], to: peer)
+            close(peer)
+            return
+        }
+        peer.pairAttempts += 1
+        let supplied = message["code"] as? String ?? ""
+        guard CompanionJSON.secureEquals(supplied, pairingCode) else {
+            send(["type": "pairError", "error": "Wrong pairing code."], to: peer)
+            if peer.pairAttempts >= 3 { close(peer) }
+            return
+        }
+        log("Paired a phone with the pairing code")
+        self.pairingCode = nil  // one-time code
+        send(["type": "paired", "token": token], to: peer)
     }
 
     private func reject(_ peer: Peer) {

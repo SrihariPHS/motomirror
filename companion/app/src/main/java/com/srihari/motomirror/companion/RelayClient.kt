@@ -1,6 +1,8 @@
 package com.srihari.motomirror.companion
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -12,19 +14,42 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * One outbound, token-authenticated TCP connection to the MotoMirror relay.
- * The phone dials out, so it works from any network the phone can reach the
- * relay from - no inbound port, no wireless debugging, no USB.
+ * One outbound, challenge-authenticated TCP connection to the MotoMirror
+ * relay. The phone dials out, so it works from any network the phone can
+ * reach the relay from - no inbound port, no wireless debugging, no USB.
  */
 class RelayClient(
     private val context: Context,
     private val settings: SettingsStore,
     private val dispatcher: CommandDispatcher
 ) {
+    enum class State { STOPPED, NOT_CONFIGURED, CONNECTING, CONNECTED, RETRYING }
+
+    data class Status(
+        val state: State,
+        val detail: String = "",
+        val retrySeconds: Int = 0,
+        val host: String = "",
+        val port: Int = 0
+    ) {
+        val summary: String
+            get() = when (state) {
+                State.CONNECTED -> "Connected"
+                State.CONNECTING -> detail.ifEmpty { "Connecting" }
+                State.RETRYING -> "Retrying in ${retrySeconds}s" +
+                    if (detail.isNotEmpty()) ": $detail" else ""
+                State.NOT_CONFIGURED -> "Not configured"
+                State.STOPPED -> "Stopped"
+            }
+    }
+
+    private val generation = GENERATION.incrementAndGet()
+
     @Volatile
     private var running = false
 
@@ -32,10 +57,15 @@ class RelayClient(
     private var socket: Socket? = null
 
     private var thread: Thread? = null
+    private val waitLock = Object()
+    private var retryRequested = false
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var discovered: Pair<String, Int>? = null
 
     fun start() {
         if (running) return
         running = true
+        registerNetworkCallback()
         thread = Thread({ loop() }, "motomirror-relay").also {
             it.isDaemon = true
             it.start()
@@ -44,11 +74,27 @@ class RelayClient(
 
     fun stop() {
         running = false
+        retryNow()
         try {
             socket?.close()
         } catch (_: Exception) {
         }
-        status = "Stopped"
+        unregisterNetworkCallback()
+        if (generation == GENERATION.get()) {
+            latestStatus = Status(State.STOPPED)
+        }
+    }
+
+    /** Skip the backoff wait and try again immediately. */
+    fun retryNow() {
+        synchronized(waitLock) {
+            retryRequested = true
+            waitLock.notifyAll()
+        }
+        try {
+            socket?.close()
+        } catch (_: Exception) {
+        }
     }
 
     private fun loop() {
@@ -58,64 +104,24 @@ class RelayClient(
             var host = settings.relayHost
             var port = settings.relayPort
             if (host.isEmpty() && token.isNotEmpty()) {
-                status = "Looking for a relay on this network"
-                val found = RelayDiscovery.discover(context)
+                publish(State.CONNECTING, "Looking for a relay on this network")
+                val found = discovered ?: RelayDiscovery.discover(context)?.also { discovered = it }
                 if (found != null) {
                     host = found.first
                     port = found.second
                 }
             }
             if (host.isEmpty() || token.isEmpty()) {
-                status = "Not configured"
-                sleep(3_000)
+                publish(State.NOT_CONFIGURED, "Enter the relay address and token, or pair with a code")
+                pause(3_000, State.NOT_CONFIGURED, "Enter the relay address and token")
                 continue
             }
-            try {
-                status = "Connecting to $host:$port"
-                val connection = Socket()
-                socket = connection
-                connection.connect(InetSocketAddress(host, port), 8_000)
-                connection.soTimeout = 45_000
-                val reader = BufferedReader(InputStreamReader(connection.getInputStream()))
-                val writer = BufferedWriter(OutputStreamWriter(connection.getOutputStream()))
-                val clientNonce = UUID.randomUUID().toString().replace("-", "")
-                send(writer, hello(clientNonce))
-                val first = JSONObject(
-                    reader.readLine() ?: throw IOException("relay closed the connection")
-                )
-                val welcome = if (first.optString("type") == "challenge") {
-                    send(
-                        writer,
-                        JSONObject().put("type", "auth").put(
-                            "proof",
-                            proof(token, first.optString("nonce"), clientNonce, "phone")
-                        )
-                    )
-                    JSONObject(reader.readLine() ?: throw IOException("relay closed during auth"))
-                } else {
-                    first
-                }
-                if (welcome.optString("type") != "welcome") {
-                    throw IOException(welcome.optString("error", "relay rejected this phone"))
-                }
-                status = "Connected"
+            val failure = try {
+                connectOnce(host, port, token)
                 backoff = 1_000L
-                while (running) {
-                    val line = try {
-                        reader.readLine()
-                    } catch (_: SocketTimeoutException) {
-                        send(writer, JSONObject().put("type", "ping"))
-                        continue
-                    } ?: break
-                    val message = JSONObject(line)
-                    when (message.optString("type")) {
-                        "command" -> send(writer, dispatcher.handle(message))
-                        "ping" -> send(writer, JSONObject().put("type", "pong"))
-                        "pong" -> Unit
-                    }
-                }
+                null
             } catch (error: Exception) {
-                status = "Offline: ${error.message ?: error.javaClass.simpleName}"
+                error.message ?: error.javaClass.simpleName
             } finally {
                 try {
                     socket?.close()
@@ -123,18 +129,66 @@ class RelayClient(
                 }
                 socket = null
             }
-            if (running) {
-                sleep(backoff)
+            if (failure != null) {
+                val seconds = (backoff / 1000).toInt()
+                publish(State.RETRYING, failure, seconds, host, port)
+                pause(backoff, State.RETRYING, failure, host, port)
                 backoff = (backoff * 2).coerceAtMost(120_000)
             }
         }
-        status = "Stopped"
+        if (generation == GENERATION.get()) latestStatus = Status(State.STOPPED)
+    }
+
+    private fun connectOnce(host: String, port: Int, token: String) {
+        publish(State.CONNECTING, "Connecting to $host:$port", host = host, port = port)
+        val connection = Socket()
+        socket = connection
+        connection.tcpNoDelay = true
+        connection.connect(InetSocketAddress(host, port), 8_000)
+        connection.soTimeout = 45_000
+        val reader = BufferedReader(InputStreamReader(connection.getInputStream()))
+        val writer = BufferedWriter(OutputStreamWriter(connection.getOutputStream()))
+
+        val clientNonce = UUID.randomUUID().toString().replace("-", "")
+        send(writer, hello(clientNonce))
+        val first = JSONObject(reader.readLine() ?: throw IOException("relay closed the connection"))
+        val welcome = if (first.optString("type") == "challenge") {
+            send(
+                writer,
+                JSONObject().put("type", "auth").put(
+                    "proof",
+                    proof(token, first.optString("nonce"), clientNonce, "phone")
+                )
+            )
+            JSONObject(reader.readLine() ?: throw IOException("relay closed during auth"))
+        } else {
+            first
+        }
+        if (welcome.optString("type") != "welcome") {
+            throw IOException(welcome.optString("error", "relay rejected this phone"))
+        }
+        publish(State.CONNECTED, "Connected", host = host, port = port)
+        while (running) {
+            val line = try {
+                reader.readLine()
+            } catch (_: SocketTimeoutException) {
+                send(writer, JSONObject().put("type", "ping"))
+                continue
+            } ?: break
+            val message = JSONObject(line)
+            when (message.optString("type")) {
+                "command" -> send(writer, dispatcher.handle(message))
+                "ping" -> send(writer, JSONObject().put("type", "pong"))
+                "pong" -> Unit
+            }
+        }
+        throw IOException("relay connection ended")
     }
 
     private fun hello(clientNonce: String): JSONObject {
         val capabilities = mutableListOf("snapshot", "tap", "longPress", "swipe", "pinch", "type", "key")
         if (PhoneAccessibilityService.isRunning()) {
-            capabilities += listOf("click", "scroll", "screenshot")
+            capabilities += listOf("click", "scroll", "screenshot", "unlock")
         }
         return JSONObject()
             .put("type", "hello")
@@ -169,17 +223,76 @@ class RelayClient(
         }
     }
 
-    private fun sleep(milliseconds: Long) {
+    /** Waits, but wakes early on retryNow(), and keeps the countdown visible. */
+    private fun pause(
+        milliseconds: Long,
+        state: State,
+        detail: String,
+        host: String = "",
+        port: Int = 0
+    ) {
+        val deadline = System.currentTimeMillis() + milliseconds
+        synchronized(waitLock) {
+            while (running && !retryRequested) {
+                val left = deadline - System.currentTimeMillis()
+                if (left <= 0) break
+                publish(state, detail, ((left + 999) / 1000).toInt(), host, port)
+                waitLock.wait(minOf(left, 1_000L))
+            }
+            retryRequested = false
+        }
+    }
+
+    private fun publish(
+        state: State,
+        detail: String = "",
+        retrySeconds: Int = 0,
+        host: String = "",
+        port: Int = 0
+    ) {
+        if (generation == GENERATION.get()) {
+            latestStatus = Status(state, detail, retrySeconds, host, port)
+        }
+    }
+
+    private fun registerNetworkCallback() {
+        if (networkCallback != null) return
+        val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                retryNow()
+            }
+
+            override fun onLost(network: Network) {
+                try {
+                    socket?.close()
+                } catch (_: Exception) {
+                }
+            }
+        }
         try {
-            Thread.sleep(milliseconds)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
+            manager.registerDefaultNetworkCallback(callback)
+            networkCallback = callback
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        val callback = networkCallback ?: return
+        networkCallback = null
+        val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        try {
+            manager?.unregisterNetworkCallback(callback)
+        } catch (_: Exception) {
         }
     }
 
     companion object {
+        private val GENERATION = AtomicInteger(0)
+
         @Volatile
-        var status: String = "Stopped"
+        var latestStatus: Status = Status(State.STOPPED)
             private set
     }
 }

@@ -7,7 +7,8 @@ import android.os.Build
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (!SettingsStore(context).autoStart) return
+        val settings = SettingsStore(context)
+        if (!settings.autoStart || !settings.wantsConnection) return
         val service = Intent(context, CompanionService::class.java)
         if (Build.VERSION.SDK_INT >= 26) {
             context.startForegroundService(service)

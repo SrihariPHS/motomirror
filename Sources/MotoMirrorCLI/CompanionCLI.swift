@@ -17,7 +17,7 @@ enum CompanionCLI {
         case "pair": return try await pair(rest)
         case "snapshot", "tap", "text", "key", "scroll", "swipe", "longpress",
              "pinch", "screenshot", "notifications", "apps", "open", "clipboard",
-             "current", "wait", "volume", "media", "paste":
+             "current", "wait", "volume", "media", "paste", "unlock", "awake", "release":
             return try await shortcut(subcommand, rest)
         default:
             throw CLIError.usage(usage)
@@ -37,21 +37,26 @@ enum CompanionCLI {
     motomirrorctl companion volume [get|set --level N]
     motomirrorctl companion media [play|pause|playPause|next|previous]
     motomirrorctl companion paste TEXT
+    motomirrorctl companion unlock|awake [--seconds N]|release
     """
 
     // MARK: serve
 
     private static func serve(_ arguments: [String]) async throws -> Int32 {
         let options = try CommandOptions(
-            arguments, valueOptions: ["port", "token", "host", "advertise"], flagOptions: ["json"]
+            arguments,
+            valueOptions: ["port", "token", "host", "advertise", "pairing-code"],
+            flagOptions: ["json"]
         )
         let port = try options.integer("port", default: 8765)
         guard (1...65535).contains(port) else {
             throw CLIError.usage("--port must be 1..65535.")
         }
         let token = options.string("token") ?? CompanionJSON.token()
+        let pairingCode = options.string("pairing-code")
+            ?? String(format: "%06d", Int.random(in: 0...999_999))
         let relay = CompanionRelay(
-            port: UInt16(port), token: token,
+            port: UInt16(port), token: token, pairingCode: pairingCode,
             log: { message in writeStandardError(message) }
         )
         try relay.start()
@@ -84,6 +89,7 @@ enum CompanionCLI {
                 "host": chosen,
                 "port": port,
                 "token": token,
+                "pairingCode": pairingCode,
                 "addresses": addresses,
                 "config": CompanionConfig.fileURL.path
             ]
@@ -93,6 +99,7 @@ enum CompanionCLI {
             writeStandardOutput("Relay listening on port \(port)")
             writeStandardOutput("Addresses: \(addresses.joined(separator: ", "))")
             writeStandardOutput("Pairing token: \(token)")
+            writeStandardOutput("Pairing code: \(pairingCode) (one-time, for the companion app's Pair button)")
             writeStandardOutput("Saved to \(CompanionConfig.fileURL.path)")
             writeStandardOutput("Enter one address and the token in the companion app, then keep this running.")
         }
@@ -177,19 +184,45 @@ enum CompanionCLI {
             valueOptions: [
                 "host", "port", "token", "args", "timeout", "out", "max",
                 "x", "y", "index", "text", "id", "desc", "duration", "scale",
-                "package", "action", "level"
+                "package", "action", "level", "seconds"
             ],
             flagOptions: ["json"]
         )
+        let config = try resolveConfig(options)
         var command = "snapshot"
         var args: [String: Any] = [:]
+
+        // An index is only meaningful for the snapshot just read, and the
+        // phone may have reconnected since. Resolve it here against a fresh
+        // snapshot, then tap coordinates, so the action cannot hit the wrong
+        // element or fail because the phone restarted.
+        if name == "tap", let index = try options.optionalInteger("index") {
+            let snapshot = try await CompanionControlClient.send(
+                CompanionCommand(cmd: "snapshot", argsJSON: "{}"),
+                config: config,
+                timeout: try options.double("timeout", default: 30)
+            )
+            let result = snapshot.raw["result"] as? [String: Any] ?? [:]
+            let nodes = result["nodes"] as? [[String: Any]] ?? []
+            guard index >= 0, index < nodes.count else {
+                throw CLIError.failure("No element #\(index); the snapshot has \(nodes.count) items.")
+            }
+            let node = nodes[index]
+            let x = (node["x"] as? Int ?? 0) + (node["w"] as? Int ?? 0) / 2
+            let y = (node["y"] as? Int ?? 0) + (node["h"] as? Int ?? 0) / 2
+            args["x"] = x
+            args["y"] = y
+        }
+
         switch name {
         case "snapshot":
             command = "snapshot"
             if let max = try options.optionalInteger("max") { args["maxNodes"] = max }
         case "tap":
             command = "tap"
-            args = try selectorArgs(options, includeDuration: false)
+            if args.isEmpty {
+                args = try selectorArgs(options, includeDuration: false)
+            }
         case "longpress":
             command = "longPress"
             args = try selectorArgs(options, includeDuration: true)
@@ -254,11 +287,17 @@ enum CompanionCLI {
             let text = options.string("text") ?? options.positionals.joined(separator: " ")
             guard !text.isEmpty else { throw CLIError.usage("Use companion paste TEXT.") }
             args["text"] = text
+        case "unlock":
+            command = "unlock"
+        case "awake":
+            command = "keepAwake"
+            args["seconds"] = try options.integer("seconds", default: 600)
+        case "release":
+            command = "releaseAwake"
         default:
             break
         }
 
-        let config = try resolveConfig(options)
         let argsJSON: String
         if options.string("args") != nil {
             argsJSON = options.string("args")!

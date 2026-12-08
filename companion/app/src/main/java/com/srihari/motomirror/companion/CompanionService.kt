@@ -15,6 +15,7 @@ class CompanionService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        running = true
         val channel = NotificationChannel(
             CHANNEL_ID,
             getString(R.string.channel_name),
@@ -42,7 +43,7 @@ class CompanionService : Service() {
         )
         val notification: Notification = Notification.Builder(this, CHANNEL_ID)
             .setContentTitle(getString(R.string.app_name))
-            .setContentText(RelayClient.status)
+            .setContentText(RelayClient.latestStatus.summary)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentIntent(openApp)
             .setOngoing(true)
@@ -55,6 +56,7 @@ class CompanionService : Service() {
     }
 
     override fun onDestroy() {
+        running = false
         relay?.stop()
         relay = null
         super.onDestroy()
@@ -65,5 +67,9 @@ class CompanionService : Service() {
     companion object {
         const val CHANNEL_ID = "companion"
         const val NOTIFICATION_ID = 1
+
+        @Volatile
+        var running = false
+            private set
     }
 }
