@@ -15,6 +15,10 @@ import android.view.KeyEvent
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 /**
  * Executes one JSON command from the relay and returns one JSON result.
@@ -25,17 +29,39 @@ class CommandDispatcher(private val context: Context) {
     private var lastNodes: List<JSONObject> = emptyList()
     private var wakeLock: PowerManager.WakeLock? = null
 
+    // One worker keeps commands serialized; the deadline keeps a hung native
+    // call from wedging the relay (the worker finishes it in the background).
+    private val worker = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "motomirror-command").apply { isDaemon = true }
+    }
+
     fun handle(request: JSONObject): JSONObject {
         val id = request.optString("id")
         val command = request.optString("cmd")
         val arguments = request.optJSONObject("args") ?: JSONObject()
         val response = JSONObject().put("id", id).put("type", "result")
+        val future = worker.submit<Any> { execute(command, arguments) }
         return try {
-            response.put("ok", true).put("result", execute(command, arguments))
+            val result = future.get(timeoutMillis(command), TimeUnit.MILLISECONDS)
+            response.put("ok", true).put("result", result)
+        } catch (_: TimeoutException) {
+            response.put("ok", false).put("error", "timed out (native call still running)")
+        } catch (error: ExecutionException) {
+            val cause = error.cause
+            response.put(
+                "ok", false
+            ).put("error", cause?.message ?: cause?.javaClass?.simpleName ?: "failed")
         } catch (error: Exception) {
             response.put("ok", false)
                 .put("error", error.message ?: error.javaClass.simpleName)
         }
+    }
+
+    private fun timeoutMillis(command: String): Long = when (command) {
+        "wait" -> 60_000
+        "snapshot", "screenshot" -> 20_000
+        "swipe", "longPress", "pinch", "tap", "click", "type", "paste", "focus" -> 15_000
+        else -> 10_000
     }
 
     private fun execute(command: String, args: JSONObject): Any {
