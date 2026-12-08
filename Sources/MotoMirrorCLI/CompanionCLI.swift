@@ -1,5 +1,6 @@
 import Foundation
 import MotoMirrorCore
+import Network
 
 // MARK: - Companion app control
 
@@ -13,6 +14,8 @@ enum CompanionCLI {
         case "serve": return try await serve(rest)
         case "addresses": return try await addresses(rest)
         case "status": return try await status(rest)
+        case "wake": return try await wake(rest)
+        case "benchmark": return try await benchmark(rest)
         case "call": return try await call(rest)
         case "pair": return try await pair(rest)
         case "snapshot", "state", "tap", "text", "key", "scroll", "swipe", "longpress",
@@ -47,6 +50,9 @@ enum CompanionCLI {
     motomirrorctl companion act --file ACTIONS.json | --args JSON [--json]
                                           (batched actions + change report)
     motomirrorctl companion ping [--json]  (5 relay->phone ping RTTs, median)
+    motomirrorctl companion wake [--json]  (FCM push-wake the phone via relay)
+    motomirrorctl companion benchmark [--json]  (TCP connect per relay address
+                                          + phone transport/RTT)
     """
 
     // MARK: serve
@@ -64,8 +70,23 @@ enum CompanionCLI {
         let token = options.string("token") ?? CompanionJSON.token()
         let pairingCode = options.string("pairing-code")
             ?? String(format: "%06d", Int.random(in: 0...999_999))
+        // Wake-on-push only when a Firebase service-account key is present;
+        // otherwise wake/unlock-while-offline fail cleanly (see STATUS.md).
+        let wakePhone: CompanionRelay.WakeHandler?
+        if let fcm = try? FCMClient.load() {
+            wakePhone = { deviceToken in
+                _ = try await fcm.sendWake(deviceToken: deviceToken, action: "wake")
+            }
+            writeStandardError("FCM wake-on-push enabled (project \(fcm.account.projectID))")
+        } else {
+            wakePhone = nil
+            writeStandardError(
+                "FCM wake-on-push disabled: no service-account key at \(FCMServiceAccount.defaultURL.path)"
+            )
+        }
         let relay = CompanionRelay(
             port: UInt16(port), token: token, pairingCode: pairingCode,
+            wakePhone: wakePhone,
             log: { message in writeStandardError(message) }
         )
         try relay.start()
@@ -183,6 +204,130 @@ enum CompanionCLI {
             writeStandardOutput(response.text)
         }
         return response.ok ? 0 : 1
+    }
+
+    // MARK: wake & benchmark
+
+    private static func wake(_ arguments: [String]) async throws -> Int32 {
+        let options = try CommandOptions(arguments, valueOptions: ["host", "port", "token"], flagOptions: ["json"])
+        let config = try resolveConfig(options)
+        let reply = try await CompanionControlClient.wake(config: config)
+        let ok = reply["ok"] as? Bool == true
+        if options.flags.contains("json") {
+            let data = try JSONSerialization.data(withJSONObject: reply, options: [.prettyPrinted, .sortedKeys])
+            writeStandardOutput(String(decoding: data, as: UTF8.self))
+        } else if ok, reply["alreadyConnected"] as? Bool == true {
+            writeStandardOutput("phone already connected")
+        } else if ok {
+            writeStandardOutput("wake push sent")
+        } else {
+            writeStandardOutput("wake failed: \(reply["error"] as? String ?? "unknown")")
+        }
+        return ok ? 0 : 1
+    }
+
+    private static func benchmark(_ arguments: [String]) async throws -> Int32 {
+        let options = try CommandOptions(arguments, valueOptions: ["host", "port", "token"], flagOptions: ["json"])
+        let config = try resolveConfig(options)
+        var hosts: [String] = []
+        for candidate in [CompanionConfig.load()?.host ?? "", config.host] + localAddresses() {
+            if !candidate.isEmpty, !hosts.contains(candidate) { hosts.append(candidate) }
+        }
+        var rows: [[String: Any]] = []
+        for host in hosts {
+            let ms = await connectMs(host: host, port: UInt16(config.port))
+            let label = transportLabel(host)
+            rows.append([
+                "host": host, "port": config.port, "transport": label,
+                "connectMs": ms as Any? ?? NSNull()
+            ])
+            if !options.flags.contains("json") {
+                let value = ms.map { String(format: "%.1f ms", $0) } ?? "unreachable"
+                writeStandardOutput("\(label)\t\(host):\(config.port)\t\(value)")
+            }
+        }
+        var phoneInfo: [String: Any] = [:]
+        if let info = try? await CompanionControlClient.send(
+            CompanionCommand(cmd: "deviceInfo"), config: config, timeout: 15
+        ), info.ok {
+            phoneInfo = info.raw["result"] as? [String: Any] ?? [:]
+            if !options.flags.contains("json") {
+                let transport = phoneInfo["transport"] as? String ?? "?"
+                let rtt = phoneInfo["rttMs"] as? Int ?? 0
+                let connect = phoneInfo["connectMs"] as? Int ?? 0
+                let wakeMs = phoneInfo["pushWakeMs"] as? Int ?? 0
+                writeStandardOutput(
+                    "phone\ttransport \(transport) via \(phoneInfo["relayHost"] as? String ?? "?"):" +
+                    "\(phoneInfo["relayPort"] as? Int ?? 0)\trtt \(rtt) ms, connect \(connect) ms" +
+                    (wakeMs > 0 ? ", last push wake \(wakeMs) ms" : "")
+                )
+            }
+        }
+        if options.flags.contains("json") {
+            let payload: [String: Any] = ["connects": rows, "phone": phoneInfo]
+            let data = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys])
+            writeStandardOutput(String(decoding: data, as: UTF8.self))
+        }
+        return 0
+    }
+
+    private static func transportLabel(_ host: String) -> String {
+        if isTailscaleAddress(host) { return "tailscale" }
+        let parts = host.split(separator: ".").compactMap { Int($0) }
+        if parts.count == 4 {
+            if parts[0] == 127 { return "lan" }
+            if parts[0] == 192 && parts[1] == 168 { return "lan" }
+            if parts[0] == 10 { return "lan" }
+            if parts[0] == 172 && (16...31).contains(parts[1]) { return "lan" }
+            return "tunnel"
+        }
+        return host == "localhost" ? "lan" : "tunnel"
+    }
+
+    private static func connectMs(host: String, port: UInt16) async -> Double? {
+        await withCheckedContinuation { continuation in
+            let started = Date()
+            let connection = NWConnection(
+                host: NWEndpoint.Host(host),
+                port: NWEndpoint.Port(rawValue: port) ?? .any,
+                using: .tcp
+            )
+            let queue = DispatchQueue(label: "motomirror.benchmark")
+            final class Done: @unchecked Sendable {
+                private let lock = NSLock()
+                private var value: Bool?
+                func take(_ new: Bool) -> Bool? {
+                    lock.lock(); defer { lock.unlock() }
+                    if value != nil { return nil }
+                    value = new
+                    return new
+                }
+            }
+            let done = Done()
+            connection.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    if done.take(true) != nil {
+                        continuation.resume(returning: Date().timeIntervalSince(started) * 1000)
+                        connection.cancel()
+                    }
+                case .failed, .cancelled:
+                    if done.take(false) != nil {
+                        continuation.resume(returning: nil)
+                        connection.cancel()
+                    }
+                default:
+                    break
+                }
+            }
+            connection.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + 3) {
+                if done.take(false) != nil {
+                    continuation.resume(returning: nil)
+                    connection.cancel()
+                }
+            }
+        }
     }
 
     // MARK: shortcuts

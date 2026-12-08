@@ -1,0 +1,62 @@
+package com.srihari.motomirror.companion
+
+import android.content.Context
+import android.content.Intent
+import android.os.PowerManager
+import android.util.Log
+import androidx.core.content.ContextCompat
+import com.google.firebase.messaging.FirebaseMessagingService
+import com.google.firebase.messaging.RemoteMessage
+
+/**
+ * Wake-on-push entry point. The app otherwise runs no persistent service:
+ * a high-priority FCM data message stamps the arrival time, starts the
+ * companion service in short-lived (idle-timeout) mode, and RelayClient
+ * measures push-arrival to connected from that stamp.
+ *
+ * Data payload: {"action":"wake","sentAt":"<epoch ms>"} — only non-sensitive
+ * routing fields, never commands or credentials.
+ */
+class MotoMirrorMessagingService : FirebaseMessagingService() {
+
+    override fun onNewToken(token: String) {
+        super.onNewToken(token)
+        SettingsStore(this).pushToken = token
+        Log.i(TAG, "FCM token registered (${token.length} chars)")
+        // If the relay is connected right now, RelayClient re-registers on
+        // its next reconnect via hello; no socket work needed here.
+    }
+
+    override fun onMessageReceived(message: RemoteMessage) {
+        val receivedAt = System.currentTimeMillis()
+        val settings = SettingsStore(this)
+        settings.pendingWakeAtMs = receivedAt
+        val sentAt = message.data["sentAt"]?.toLongOrNull()
+        Log.i(
+            TAG,
+            "wake push received action=${message.data["action"]} " +
+                "sentAtAgeMs=${sentAt?.let { receivedAt - it }}"
+        )
+        // Hold a short wakelock so the service start and first connect are
+        // not raced by doze. High-priority FCM is exempt from FGS-start
+        // background restrictions, this is just belt and braces.
+        try {
+            val power = getSystemService(Context.POWER_SERVICE) as PowerManager
+            power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "motomirror:wake")
+                .acquire(60_000)
+        } catch (error: Exception) {
+            Log.w(TAG, "wakelock failed", error)
+        }
+        val intent = Intent(this, CompanionService::class.java)
+            .putExtra(CompanionService.EXTRA_IDLE_MINUTES, 5)
+        try {
+            ContextCompat.startForegroundService(this, intent)
+        } catch (error: Exception) {
+            Log.e(TAG, "could not start companion service from push", error)
+        }
+    }
+
+    companion object {
+        private const val TAG = "MotoMirrorFCM"
+    }
+}

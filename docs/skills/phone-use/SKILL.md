@@ -1,141 +1,178 @@
 ---
 name: phone-use
-description: Observe and drive a real Android phone from an agent using motomirrorctl (adb + scrcpy). Use when a task needs the phone's UI, apps, notifications, files, or screen, or when the user says "use my phone", "open it on my phone", "check my phone", "tap", "type", or "mirror".
+description: Observe and drive a real Android phone through the MotoMirror companion app (no USB, no Wireless debugging): state with stable element ids, batched acts with a change report, screenshots, and consent-based unlock-request/wait-for-unlock. Use when a task needs the phone's UI, apps, notifications, or screen, or when the user says "use my phone", "open it on my phone", "check my phone", "tap", "type", "unlock my phone", or "mirror".
 ---
 
-# Phone use
+# Phone use (companion first)
 
-You can see and operate a physical Android phone through `motomirrorctl` (this
-repo) or its MCP server. Think of it as a small computer with a single window:
-observe, act on one thing, observe again.
+Drive the phone through `motomirrorctl companion …` (Mac relay + companion
+Android app over its outbound connection), or the MCP tools
+`companion_*`. Think of it as a small computer with a single window:
+observe, act on one thing, observe again. `adb` still works for installs,
+files and logcat; it is no longer needed for control.
 
 ## Connect first
 
 ```bash
-motomirrorctl devices            # what is attached?
-motomirrorctl info               # model, Android, battery, screen
+motomirrorctl companion status      # relay reachable? phone connected?
+motomirrorctl companion ping        # 5 RTTs through relay->phone, median ms
+motomirrorctl companion benchmark   # TCP connect per relay address + phone transport
 ```
 
-One device is enough; pass `--serial SERIAL` only when several are attached.
-USB or wireless both work. If the list is empty, ask the user to connect the
-phone (USB with debugging authorized, or Wireless debugging on the same
-network) instead of guessing.
+- `phone connected: moto g85 5G` — good to go.
+- `relay reachable, no phone connected` — the app is not running/reachable.
+  Try `companion wake` (FCM push, needs Firebase configured on the relay;
+  when it is not, it says so cleanly). Otherwise ask the user to open the
+  MotoMirror Companion app on the phone and press Connect.
+- `No pairing token` — run `motomirrorctl companion serve` once on the Mac
+  (or start the launchd relay) and pair the app with the 6-digit code it
+  prints.
 
-## The loop
+Transports, fastest first: LAN, Tailscale, tunnel hostname. The phone races
+all configured addresses in parallel; you never pick one by hand. The
+phone-side host field may list several (`192.168.x.x,100.x.y.z,host,…`).
+
+## The loop: state → act → verify
 
 ```bash
-motomirrorctl ui snapshot                      # numbered elements, reading order
-motomirrorctl ui tap --index 3                  # act on one
-motomirrorctl ui snapshot                      # verify the screen changed
+motomirrorctl companion state                 # screen + elements with e-ids
+motomirrorctl companion tap --index 3         # act on element #3 (e4)
+motomirrorctl companion state                 # verify the screen changed
 ```
 
-`ui snapshot` prints one line per meaningful element:
+`state` (alias `snapshot`) prints one line per meaningful element:
 
 ```
-screen 1080x2400 portrait · 17 elements · 12 shown
-#0 [button] "Navigate up" @70,201 (140x133) clickable
-#1 [container] "Wireless debugging" id=com.android.settings:id/collapsing_toolbar @540,353 (1080x490)
-#2 [text] "192.168.4.83:41619" id=android:id/summary @227,1184 (294x47)
+screen 1080x2400 portrait · 17 elements
+#0 [button] "Navigate up" @70,201 (140x133) clickable  (e1)
 ```
 
-- `#N` is the index for `ui tap --index N`. It is only valid for the snapshot
-  you just read; re-read after every action.
-- Prefer a stable target when you have one:
-  `ui tap --text "Battery"`, `ui tap --id settings:id/search`, `ui tap --desc "Search settings"`.
-- `ui find --text ... --json` returns full element records (bounds, id, class).
+- `#N` / `e{N+1}` target that element in the *latest* snapshot:
+  `tap --index N`, `tap --eid e12`, plus `--text`, `--id`, `--desc`, or
+  `--x/--y`. Re-read state after every action; ids are per-snapshot.
+- Password fields are redacted before they leave the phone. Never ask to
+  read a credential field.
 
-## Commands
+### Batched act (preferred for predictable sequences)
+
+One call, several actions, with a change report as verification:
+
+```bash
+motomirrorctl companion act --file /tmp/actions.json
+# [{"cmd":"launch","args":{"package":"com.android.settings"}},
+#  {"cmd":"tap","args":{"text":"Battery"}},
+#  {"cmd":"type","args":{"text":"hello"}}]
+```
+
+Result: per-action ok/error (stops at first failure) plus `changed` —
+package before/after, element counts, and labels that appeared/gone.
+If `changed.summary` does not say what you expected, take a fresh `state`
+before acting again. Do not fire blind tap sequences through screens you
+have not seen.
+
+## Commands (companion CLI)
 
 | Goal | Command |
 | --- | --- |
-| See the screen as elements | `ui snapshot [--max N] [--json]` |
-| Screenshot | `ui snapshot --screenshot /tmp/phone.png` or `screenshot --out /tmp/phone.png` |
-| Tap | `ui tap --index N` · `ui tap --text T` · `ui tap --id ID` · `ui tap --x 540 --y 1200` |
-| Long press | `ui longpress --text T` or `ui longpress --x X --y Y --duration 800` |
-| Scroll content | `ui scroll down` (finger up, reveals lower content), `up`, `left`, `right` |
-| Drag | `ui drag X1 Y1 X2 Y2 --duration 600` |
-| Type into the focused field | `ui text "hello world"` |
-| Key event | `ui key KEYCODE_ENTER` (names such as `HOME`, `BACK`, `KEYCODE_TAB`) |
-| Swipe | `ui swipe X1 Y1 X2 Y2 --duration 300` |
-| Navigate | `ui nav back` · `ui nav home` · `ui nav recents` |
-| Wait for something | `ui wait --text "Downloaded" --timeout 20` |
-| Read notifications | `ui notifications --limit 20 [--json]` |
-| Apps | `apps current` · `apps launch com.android.settings` · `apps stop ...` · `apps list --system` |
-| Open a link | `open https://example.com` |
-| Files | `files push ./a.txt /sdcard/Download/a.txt` · `files pull ...` · `files ls /sdcard` |
-| Raw shell | `shell 'dumpsys battery'` |
-| Screen and volume | `screen wake` · `screen sleep` · `screen rotate 1` · `volume get` · `volume set 8` |
-| Logs | `logcat -n 100` |
+| See screen as elements | `companion state [--max N] [--json]` |
+| Screenshot | `companion screenshot --out /tmp/phone.jpg` |
+| Tap / long-press | `companion tap --index N\|--eid e12\|--text T\|--id ID\|--x X --y Y` · `longpress …` |
+| Type (unicode ok) | `companion text "hello"` · `paste TEXT` |
+| Key / global | `companion key back\|home\|recents\|notifications\|quickSettings\|lock\|screenshot` |
+| Scroll / swipe / pinch | `companion scroll down\|up\|left\|right` · `swipe X1 Y1 X2 Y2` · `pinch SCALE` |
+| Wait for UI | `companion wait --text "Downloaded" --timeout 20` |
+| Batch | `companion act --file actions.json\|--args '[…]'` |
+| Apps | `companion apps current\|launch` · `companion current` · `companion open URL` |
+| Notifications / clipboard / volume / media | `companion notifications\|clipboard\|volume get\|set --level N\|media …` |
+| Ping / benchmark | `companion ping` · `companion benchmark` |
+| Wake a sleeping phone | `companion wake` (FCM push; needs relay FCM key) |
+| Unlock (consent) | `companion unlock-request [REASON] [--timeout SECS] [--grant-minutes N]` |
+| Poll unlock state | `companion wait-unlock [--timeout SECS]` · `companion call unlockStatus` |
+| Keep screen on | `companion awake --seconds 600` · `companion release` |
+| Any command | `companion call CMD [--args JSON] [--timeout SECS] [--json]` |
 
-Add `--json` to commands that support it when you need machine-readable output.
-
-## Rules of thumb
-
-- Keep the phone unlocked while you work. A locked screen hides the real app
-  from uiautomator and may show a secure window you cannot read.
-- One action, then re-observe. Do not fire a batch of taps into a screen you
-  have not seen.
-- `ui text` goes through Android's `input text`: ASCII only, spaces become `%s`.
-  For unicode or emoji, set the text with a companion-app `setText` action or
-  paste it into the field another way.
-- Prefer the front door: `apps launch PACKAGE` or `open URL` instead of tapping
-  through menus.
-- Scrolling: `ui scroll down` means "show me what is further down", so the
-  finger travels upward.
-- Destructive or public actions (delete, send, pay, post) need the user's
-  confirmation unless they explicitly asked for that outcome.
-- Never type a password you were not given, and do not read credential fields.
-  Ask the user to enter secrets on the phone.
-
-## MCP
-
-`motomirrorctl mcp` is a stdio MCP server with 34 tools: `devices_list`,
-`device_info`, `screenshot`, `apps_*`, `open_url`, `ui_snapshot`, `ui_find`,
-`ui_tap`, `ui_longpress`, `ui_scroll`, `ui_drag`, `ui_wait`, `ui_navigate`,
-`input_text`, `input_key`, `swipe`, `notifications`, `files_*`, `shell`,
-`screen`, `volume`, `logcat`, `wait_for_app`, `mirror_*`.
-
+MCP equivalents: `companion_status`, `companion_snapshot`,
+`companion_tap`, `companion_text`, `companion_key`,
+`companion_screenshot`, `companion_notifications`,
+`companion_unlock` (waits; args reason/timeoutSeconds/grantMinutes),
+`companion_unlock_status`, `companion_act`, `companion_keep_awake`.
 Client config:
 
 ```json
-{
-  "mcpServers": {
-    "motomirror": {
-      "command": "/Users/srihari/.local/bin/motomirrorctl",
-      "args": ["mcp"]
-    }
-  }
-}
+{ "mcpServers": { "motomirror": {
+  "command": "/Users/srihari/.local/bin/motomirrorctl", "args": ["mcp"] } } }
 ```
 
-From the command line, `motomirrorctl agent call ui_snapshot --args '{"serial":"192.168.4.83:41619"}' --json`
-is the same call without an MCP client.
+## Unlocking, with consent (never type a credential)
 
-## Fast path
+When the phone is locked, `unlock-request` runs this flow — the agent
+never sees, stores or types the PIN/password/pattern, and nothing tries
+to bypass the keyguard:
 
-When the companion app is running (`motomirrorctl companion status`), prefer it
-for repeated UI reads. On a Moto G85: `ui snapshot` over adb takes about 4 s
-(uiautomator dump), while `companion snapshot` takes about 40 ms through the
-accessibility service. Keep adb for installing APKs, pushing files, and logcat.
-The companion also works when the phone is away from the Mac, over Tailscale.
+1. Phone shows **“Agent requests access”** with **Allow for N minutes** /
+   **Allow once** / **Deny** (skipped while a grant from an earlier Allow
+   is still active — the *credential* prompt is never skipped).
+2. User authenticates with the system's own fingerprint/face/PIN prompt.
+3. Agent gets `unlocked`, or a clean error: `denied: …` /
+   `timeout: …` (exit 1). `wait-unlock` polls `unlockStatus` (locked,
+   grant, audit events) for scripts that requested earlier.
 
-## When the phone is elsewhere
+Rules:
 
-Wireless debugging uses a random port and advertises over mDNS:
+- The Allow tap and the authentication are the **user's**, on the device.
+  If nobody responds you will get `timeout:` — report it, don't retry-loop.
+- A grant lasts `--grant-minutes` (default 30) and only skips step 1.
+  The user can revoke it in the app (Unlock consent log → Revoke).
+- If it returns `denied: unlock requests are disabled…`, the user turned
+  the app's “Allow agents to request unlock” switch off. Ask them to
+  re-enable it in MotoMirror Companion; do not work around it.
+- Keep the phone awake during long tasks with `companion awake`.
+
+## adb fallback (still handy)
 
 ```bash
-motomirrorctl wireless discover --json     # host, pairing and connect ports
-motomirrorctl wireless pair --host H --port P --code 123456
-motomirrorctl wireless connect --host H --port P
+motomirrorctl devices --json
+motomirrorctl shell 'dumpsys battery'          # raw adb shell
+motomirrorctl files push/pull/ls …             # file transfer
+motomirrorctl logcat -n 100
 ```
 
-If the phone is on another network, put both ends on Tailscale and use the
-phone's 100.x address; `motomirrorctl tailscale peers` lists Android peers.
+Use adb for installing APKs and logcat. UI control through the companion
+is ~100× faster than uiautomator dumps (snapshot ≈40 ms vs ≈4 s) and
+works with the phone away from the Mac (LAN/Tailscale/tunnel + FCM wake).
+
+## Rules of thumb
+
+- One action (or one `act` batch), then re-observe via the change report.
+- Prefer the front door: `apps launch PACKAGE` / `open URL` over tapping
+  through menus; `--text`/`--id` selectors over coordinates when stable.
+- Scrolling: `scroll down` means “show me what is further down”.
+- Destructive or public actions (delete, send, pay, post) need the user's
+  confirmation unless they explicitly asked for that outcome.
+- Never type a password you were not given; ask the user to enter secrets
+  on the phone. Password fields never leave the device.
+- Screenshots: the app retries Android's ~1/s accessibility rate limit
+  once; a secure window (banking, lock credential) cannot be captured —
+  snapshot instead.
 
 ## Troubleshooting
 
-- `No usable Android device` — connect the phone; `devices --json` shows `offline` or `unauthorized` states.
-- `unauthorized` — unlock the phone and accept the USB debugging prompt.
-- `uiautomator produced no hierarchy` — screen locked, a secure screen (banking, password manager), or a transient dump failure; retry once, then screenshot instead.
-- `No UI element matched` — take a fresh snapshot; text may be truncated or the element may not be exposed to accessibility.
-- Mirroring needs `scrcpy`; UI control only needs `adb`.
+- `relay reachable, no phone connected` — open the companion app on the
+  phone (Connect), check Wi-Fi/Tailscale, or `companion wake`.
+- `FCM wake is not configured` — relay has no service-account key at
+  `~/.config/motomirror/fcm-service-account.json`; wake needs the user to
+  provide Firebase files (see STATUS.md NEEDS USER). The LAN/Tailscale
+  connection itself is unaffected.
+- `denied: …` / `timeout: …` from unlock — the user declined or didn't
+  respond. Surface it; don't retry silently.
+- `Accessibility service is off` — after an APK install or force-stop
+  Android turns it off. User re-enables: Companion app → Permissions →
+  Accessibility (or Settings → Accessibility → MotoMirror phone control).
+- `No UI element matched` — fresh `state`; the element may not be exposed
+  to accessibility, or the screen changed under you.
+- `unauthorized` (adb) — unlock the phone and accept the USB-debugging
+  prompt. Companion path does not need USB debugging at all.
+- Slow/failing connects — `companion benchmark`: LAN should be single-digit
+  ms; Tailscale needs the phone app signed in and on (the companion home
+  screen has a one-tap button that opens Tailscale); tunnel is the fallback
+  hostname in the phone's host list.

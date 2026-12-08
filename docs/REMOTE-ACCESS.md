@@ -28,12 +28,26 @@ never sent over the wire.
 
 ## Unlocking, with consent
 
-An agent can ask the phone to unlock with `motomirrorctl companion unlock` (or
-the `companion_unlock` MCP tool). On a secure lock this only brings up the
-system's own PIN/pattern/biometric prompt: **the user unlocks, the agent never
-sees the credential**. Password fields are redacted from every snapshot, and
-the app has an **Allow agents to request unlock** switch for consent. The
-companion command also returns whether the device is secure and was locked.
+`motomirrorctl companion unlock-request [REASON] [--timeout SECS]
+[--grant-minutes N]` (alias `unlock`; MCP `companion_unlock`;
+`companion wait-unlock` polls `unlockStatus`) drives a two-step consent
+flow, and the agent never sees, stores or types the credential:
+
+1. The phone shows **"Agent requests access"** - **Allow for N minutes**,
+   **Allow once**, or **Deny**. While a grant from an earlier Allow is
+   active this tap is skipped; the credential prompt never is.
+2. The system PIN/pattern/biometric prompt appears: **the user
+   authenticates to Android directly**.
+
+The command waits (default 120 s) and returns `unlocked`, or a clean
+`denied: ...` / `timeout: ...` error (exit 1). Every request, grant, denial,
+expiry and revoke is audit-logged on the phone (`unlockStatus` exposes
+lock state, grant and the log; the home screen shows the log and a
+**Revoke unlock grant** button). Password fields are redacted from every
+snapshot, and the app's **Allow agents to request unlock** switch gates
+the whole feature. If the phone is offline but push-registered, the relay
+wakes it by FCM and queues the unlock until it reconnects.
+
 
 `motomirrorctl companion awake --seconds 600` holds a partial wake lock while
 an agent works, and `companion release` drops it.
@@ -98,26 +112,33 @@ Tailscale notes:
 - Prefer `--advertise tailscale` when starting a relay by hand if you want the
   saved config to point at the tailnet address by default.
 
-## Wake-from-anywhere with FCM (optional extension)
+## Wake-from-anywhere with FCM (implemented; needs Firebase files)
 
-Tailscale keeps a lightweight tunnel open, which costs some battery. The
-Find-My-Device pattern is a high-priority Firebase Cloud Messaging push that
-wakes the app briefly, which costs almost nothing while idle. This needs a
-Firebase project you own:
+The app idles with no persistent service. A high-priority FCM data message
+(`{"action":"wake","sentAt":...}`) starts `CompanionService` in
+short-lived mode: it connects, works, and stops itself after 5 min idle
+(or 90 s if it never connects). `motomirrorctl companion wake` asks the
+relay to push; the relay also pushes automatically to fulfil an
+`unlock-request` made while the phone is offline, queuing the command
+until the phone reconnects. Push-to-connected time is measured on both
+sides (relay log + `deviceInfo.pushWakeMs` + `benchmark`).
 
-1. Create a Firebase project and an Android app for
-   `com.srihari.motomirror.companion`, then download `google-services.json`
-   into `companion/app/`.
-2. Add the `com.google.gms.google-services` Gradle plugin and the Firebase
-   Messaging dependency.
-3. Have the app register its FCM token with the relay, and send a data message
-   when the relay wants the phone to reconnect.
-4. On the relay side, send through the FCM HTTP v1 API with a service-account
-   JSON key.
+Implemented end to end (Android `MotoMirrorMessagingService`, relay
+push-token registry, Swift FCM HTTP v1 sender with openssl-signed JWT),
+but **inert until the Firebase files exist**:
 
-The app's `RelayClient` is deliberately transport-agnostic: a push only needs
-to start the service, and the existing reconnect loop does the rest. Without
-Firebase credentials this path is not enabled.
+1. Put `google-services.json` in `companion/app/` (project
+   `motomirror-companion`, Android app `com.srihari.motomirror.companion`).
+   The Gradle plugin applies itself only when the file is present, so
+   builds stay green beforehand.
+2. Put the service-account key at
+   `~/.config/motomirror/fcm-service-account.json` on the relay machine.
+3. Rebuild + reinstall the APK, open the app once so it registers its FCM
+   token with the relay (sent in `hello`), restart the relay.
+4. Verify: `companion wake` while connected says "already connected";
+   force-stop the app, then `companion wake` sends a push and the status
+   shows the phone reconnecting. Without step 2 the relay starts with
+   "FCM wake-on-push disabled" and wake calls fail cleanly.
 
 ## Battery
 
@@ -141,6 +162,14 @@ through the CLI:
 | UI snapshot (40 elements) | 36-85 ms | 4009 ms (`ui snapshot`) |
 | key home | 19 ms | - |
 | screenshot | 173 ms JPEG / 415 ms PNG (1600 px) | - |
+
+2026-12-08 re-measure (mini relay, Moto G85 on LAN): CLI `companion ping`
+median 5.9 ms (includes a fresh authenticated control connection per call);
+phone-reported connect 33-122 ms, RTT 15-16 ms. Relay candidates now race
+in parallel (LAN/Tailscale/tunnel), so a dead first address adds ~0 ms.
+Tailscale phone-path and tunnel numbers are pending the phone joining the
+tailnet / a tunnel hostname being configured; Mac-side TCP to its own
+Tailscale address is ~1-3 ms, which is NOT the phone path.
 
 The companion is about 100x faster for repeated UI reads because it uses the
 accessibility service directly instead of uiautomator's dump. Android rate-limits

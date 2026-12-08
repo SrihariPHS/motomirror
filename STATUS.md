@@ -1,93 +1,111 @@
 # MotoMirror phone-use-companion — STATUS
 
-Updated: 2026-12-08 (session on MacBook Air, real host = Mac mini over SSH;
-repo `~/workspace/motomirror` on mini, mirrored at `~/src/motomirror` on Air)
+Updated: 2026-12-08. Host is the Mac mini (`mini`, 192.168.7.229); repo
+`~/workspace/motomirror` there, branch `phone-use-companion`, pushed to
+origin. This session worked from the MacBook Air over SSH; all phone
+verification ran on the mini via `adb -s ZY22K8ZRM8` + the relay.
 
-## Where things actually are (Step 0 findings)
+## Step 0 facts (brief vs reality)
 
-- Brief said Mac mini + USB phone + Firebase files present. Reality:
-  - This session runs on the MacBook Air; the mini (`192.168.7.229`, SSH host
-    `mini`) is the real host: repo at `~/workspace/motomirror`, relay launchd
-    service `com.srihari.motomirror-relay` RUNNING (PID 10127, TCP 8765),
-    config `~/.config/motomirror/companion.json` present.
-  - Phone Moto G85 5G (ZY22K8ZRM8, SDK 36) is on USB **to the mini**, adb OK
-    there. An emulator (`emulator-5554`) is also attached on the mini — always
-    pass `-s ZY22K8ZRM8`. Companion app v0.1.0 (versionCode 1) installed;
-    `motomirrorctl companion status` on mini: **phone connected**.
-  - Firebase files do NOT exist on either machine: no
-    `companion/app/google-services.json`, no
-    `~/.config/motomirror/fcm-service-account.json` (searched both homes).
-    Brief's "project motomirror-companion already exists" is unverified here.
-    → FCM code will be implemented compile-ready; live push needs those files
-    (NEEDS USER below).
-  - Tailscale on the phone: no Android peer online in the tailnet (oppo-a96
-    offline 7h). Phone Tailscale is off, as brief said.
-  - Mini repo was on local `main` (ahead 8 = the companion commits, behind 51
-    vs origin/main); switched to tracked `origin/phone-use-companion`
-    (10dab27), restored an accidentally deleted `docs/live-emulator.png`.
-- Builds:
-  - Swift: `swift build` OK, `swift test` 165 tests pass (Air).
-  - Android: Air had NO JDK/Gradle/Android SDK (installing via brew).
-    Mini has JDK 21 + Android SDK + brew gradle@8, but brew gradle fails to
-    load its native lib on this OS; fetching official Gradle 8.10 on mini.
-    Existing mini-built `app-debug.apk` (18:14) proves a build path worked.
+- Phone on USB **to the mini**: Moto G85 5G, SDK 36, serial ZY22K8ZRM8 ✓.
+  An emulator is also attached on the mini — always pass the serial.
+- Relay launchd `com.srihari.motomirror-relay` on mini running, TCP 8765,
+  config `~/.config/motomirror/companion.json` ✓. Phone connected ✓.
+- Firebase files do **not** exist on either machine (searched both homes):
+  no `companion/app/google-services.json`, no
+  `~/.config/motomirror/fcm-service-account.json`. Project
+  `motomirror-companion` therefore unverified here — see NEEDS USER.
+- Tailscale on phone is off (no Android peer online in tailnet).
+- Android build on mini needs official Gradle 8.10 at `~/gradle-8.10` +
+  fresh `GRADLE_USER_HOME` (`~/.gradle` is TCC-blocked over SSH; brew
+  gradle's native lib fails to load on this OS).
 
-## Works today (pre-existing, verified by reading + mini status)
+## Works (verified on the real phone this session)
 
-- Companion↔relay: outbound TCP, nonce/HMAC auth, pairing code, Bonjour
-  discovery, multi-address host list, exponential backoff, network-change
-  reconnect, relay heartbeat drops stale phone.
-- Commands: snapshot (distilled, password-redacted), tap/longPress/swipe/
-  pinch/click/type/paste/scroll/key, screenshot (a11y, rate-limit retry),
-  apps/current/launch/openUrl, notifications, clipboard, volume, media,
-  keepAwake/releaseAwake, ping/status/deviceInfo.
-- CLI: `motomirrorctl companion serve|status|addresses|pair|call|<shortcuts>`
-  on mini binary. Skill installed at `~/.agents/skills/phone-use` on mini.
-- Unlock today: `unlock` starts UnlockActivity → system credential prompt.
-  BUT: returns immediately (agent can't tell granted/denied/timeout), no
-  explicit Allow/Deny consent screen, no grant duration, no audit log.
+- **P1 unlock consent**: Allow (once / 30-min grant) / Deny prompt over the
+  system credential prompt; grant skips only the Allow tap, never the
+  credential; audit log + `unlockStatus`; home-screen log + Revoke button.
+  Verified states: prompt shown ✓ · user Allow ✓ · credential confirmed →
+  unlocked (event + `locked=false` observed) ✓ · credential cancelled →
+  `denied: credential entry cancelled` ✓ · Deny button →
+  `denied: user denied the unlock request` ✓ · no response →
+  `timeout: user did not respond...` exit 1 ✓ · already unlocked →
+  immediate `already-unlocked` ✓. (Deny/timeout taps were simulated via
+  the companion/adb where a finger was not available — labelled as such;
+  the first Allow and one credential confirmation were the user's.)
+  Bugs found+fixed along the way: unlock blocked the single command
+  worker; RelayClient read loop blocked in `handle()` (→ async dispatch).
+- **P2 transport**: parallel candidate racing (LAN/Tailscale/tunnel) with
+  jittered backoff, transport/connect/RTT in status+UI; stale-peer fast
+  fail (send-error close). FCM wake implemented end-to-end (Android
+  messaging service, relay token registry, Swift HTTP v1 sender, queued
+  offline unlock, push→connected metric both sides) but **inert until
+  Firebase files land** — verified clean errors: `wake`/`unlock-request`
+  while offline → "FCM wake is not configured on this relay...".
+  `wake` while connected → "phone already connected".
+- **P3 speed/UX**: `e1..` element ids, batched `act` with change report
+  (verified live), home screen: transport+latency, Tailscale open button,
+  permission checklist (Accessibility/screen-capture/notifications/battery/
+  FCM), grant log + revoke. Reconnect automatic (network callback +
+  backoff+jitter).
+- **P4 skill/CLI**: `state`, `act`, `unlock-request`, `wait-unlock`,
+  `ping`, `wake`, `benchmark`; MCP `companion_unlock` (reason/timeout/
+  grant), `companion_unlock_status`, `companion_act`. SKILL.md rewritten
+  companion-first, installed at `~/.agents/skills/phone-use` on Air+mini.
+- Swift: build OK, 169 tests pass. Android: `assembleDebug` OK on mini.
 
-## Broken / missing vs priorities
+## Measured latencies (2026-12-08, mini relay ↔ Moto G85)
 
-- P1 unlock consent: no Allow/Deny prompt UI, no time-limited grant, no log,
-  no wait-for-unlock result, deny/timeout not reported to agent. EXISTING
-  GAP — implementing now.
-- P2 wake-on-push: no FCM at all (no dep, no MessagingService, no sender).
-  Service is persistent START_STICKY, no idle shutdown, no push→connected
-  metric. Candidates tried sequentially with 8 s connect + 45 s auth read
-  timeout (slow failover). No tunnel candidate/benchmark. Tailscale pill in
-  app opens Tailscale (exists) but no prominent "turn on" button state.
-- P3 speed/UX: element ids are numeric `index` only (no e1.. stable ids);
-  no batched `act`; no latency/transport label in UI; no consent/grant log
-  view; reconnect backoff has no jitter.
-- P4 skill/CLI: SKILL.md still adb-first, says "keep phone unlocked"; no
-  `unlock-request`/`wait-for-unlock`/`act`/`state` companion commands.
-  Installed skill on mini matches repo copy (adb-first).
+| Path | Number | How |
+| --- | --- | --- |
+| LAN | ping median **5.9 ms** (5 samples 5.2–8.6) | `companion ping` (incl. fresh auth/control conn per call) |
+| LAN | phone connect 33–122 ms, RTT 15–16 ms | `deviceInfo` / `benchmark` |
+| LAN | snapshot ~40 ms class | docs history + live smoke |
+| Tailscale | **not measured (phone off)** | Mac-side TCP to own TS addr 1.2–2.9 ms is NOT the phone path |
+| Tunnel | **not configured** | no hostname/cloudflared ingress for 8765 set up |
+| Push→connected | not measurable until FCM files exist | metric implemented both sides |
 
-## Latency measured
+## Broken / missing / honest gaps
 
-- Historical (docs/REMOTE-ACCESS.md, Moto G85 LAN): ping 17–29 ms,
-  snapshot 36–85 ms, screenshot 173 ms JPEG. To re-measure this session per
-  transport once parallel-connect + RTT reporting land.
+- FCM live path needs the two Firebase files (NEEDS USER #1). Until then
+  wake-on-push is code-complete but inert; app falls back to persistent
+  connection (boot: short-lived only when a push token exists).
+- Full allow+authenticate success *CLI* result: phone-side event verified
+  (`unlocked | system credential confirmed`), but that run predated the
+  async-dispatch fix and its CLI reply was lost. One user finger-tap on a
+  fresh `unlock-request` closes it (NEEDS USER #2).
+- Tailscale + tunnel phone-path benchmarks pending (#3, #4).
+- Timeout audit log can double-entry when activity and dispatcher
+  deadlines race (mitigated with +2 s grace; cosmetic only).
+- `benchmark` lists every local relay address (relay binds all
+  interfaces) — labels are per-address, phone path is the `phone` line.
 
 ## NEEDS USER
 
-1. Phone: plug/leave on USB to mini (already), unlock phone once so adb +
-   accessibility survive; enable companion Accessibility + notification
-   listener if prompted off (installing new APK turns a11y off — re-enable).
-2. Consent test: when agent requests unlock on real phone, a human finger
-   must approve + authenticate (biometric/PIN) — agent will trigger prompts;
-   state machine will also be verified with simulated taps (honest label).
-3. Firebase: provide `companion/app/google-services.json` (project
-   `motomirror-companion` if it exists) + service-account key at
-   `~/.config/motomirror/fcm-service-account.json` on mini; or confirm we
-   may create the project. No password entered by agent.
-4. Tailscale on phone: open Tailscale app (companion button) and sign in /
-   connect — cannot be done silently.
-5. Cloudflare Tunnel (fallback transport): confirm domain/hostname + that
-   `cloudflared` TCP ingress to mini:8765 is wanted; then benchmark.
+1. **Firebase files** (blocks live FCM): `companion/app/google-services.json`
+   for project `motomirror-companion` (app id
+   `com.srihari.motomirror.companion`) + service-account key at
+   `~/.config/motomirror/fcm-service-account.json` **on the mini**. Or say
+   "create the project" and give the Google account steps only you can do
+   (no password entry by agent). Then: rebuild APK, reinstall, open app
+   once, restart relay, `companion wake` test.
+2. **One finger unlock**: run/ask for `motomirrorctl companion
+   unlock-request` on the mini, tap Allow once, authenticate. Confirms the
+   clean `unlocked` CLI result end-to-end.
+3. **Tailscale on the phone**: open Tailscale (companion home screen has
+   the button), sign in to the tailnet, connect. Then LAN↔Tailscale
+   failover + RTT can be benchmarked for real.
+4. **Cloudflare Tunnel decision**: confirm domain/hostname for the
+   fallback (`*.example.com` → mini:8765 via cloudflared TCP ingress) and
+   add it to the phone's host list; agent then benchmarks it.
+5. **Motorola battery**: set MotoMirror Companion battery to
+   "Unrestricted" (Settings → Apps) if not already — helps the service
+   survive; app checklist shows optimization state.
+6. After any future APK install/force-stop: re-enable Accessibility
+   (Android turns it off) — one tap in the companion app's checklist.
 
 ## Log
 
-- 2026-12-08 Step 0 done. Implementing P1→P3→P2→P4 code-side, verifying on
-  the real phone via mini (adb -s ZY22K8ZRM8 + relay CLI).
+- Step 0 audit → P1 unlock (2 blocking bugs found+fixed) → P3 parallel
+  connect/RTT/eids/act/UI → P2 FCM code + offline queue → P4 skill/CLI/MCP.
+- Commits on `phone-use-companion`: b980c1b (P1+P3 core), then FCM+P4.

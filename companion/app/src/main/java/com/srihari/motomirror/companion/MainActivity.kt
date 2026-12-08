@@ -428,7 +428,8 @@ class MainActivity : Activity() {
             "${mark(PhoneAccessibilityService.isRunning())} Accessibility service (control + UI tree)",
             "${mark(PhoneAccessibilityService.isRunning())} Screen capture (accessibility screenshot)",
             "${mark(PhoneNotificationListener.instance != null)} Notification access",
-            "${mark(power.isIgnoringBatteryOptimizations(packageName))} Battery optimization exempt"
+            "${mark(power.isIgnoringBatteryOptimizations(packageName))} Battery optimization exempt",
+            "${mark(settings.pushToken.isNotEmpty())} Push wake (FCM token registered)"
         ).joinToString("\n")
 
         val grantLines = ConsentStore(this).recentLines(8)

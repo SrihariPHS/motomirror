@@ -171,6 +171,7 @@ public final class CompanionRelay {
         var pendingDevice: [String: Any]?
         var clientNonce: String?
         var serverNonce: String?
+        var pushToken: String?
         var pairAttempts = 0
         var lastSeen = Date()
 
@@ -179,10 +180,23 @@ public final class CompanionRelay {
         }
     }
 
+    /// Sends a wake push for a device token. Nil disables wake-on-push:
+    /// `wake` requests and offline unlocks then fail cleanly.
+    public typealias WakeHandler = @Sendable (String) async throws -> Void
+
+    private struct QueuedUnlock {
+        let message: [String: Any]
+        let control: Peer
+        let id: String
+    }
+
     private let port: UInt16
     private let token: String
     private var pairingCode: String?
     private let log: Log
+    private let wakePhone: WakeHandler?
+    private let pushTokenURL: URL
+    private let wakeGrace: TimeInterval
     private let queue = DispatchQueue(label: "motomirror.companion.relay")
     private var listener: NWListener?
     private var heartbeat: DispatchSourceTimer?
@@ -190,16 +204,27 @@ public final class CompanionRelay {
     private var phone: Peer?
     private var controls: [ObjectIdentifier: Peer] = [:]
     private var pending: [String: Peer] = [:]
+    private var pushToken: String?
+    private var wakeRequestedAt: Date?
+    private var lastWakeConnectMs: TimeInterval?
+    private var queuedUnlock: QueuedUnlock?
 
     public init(
         port: UInt16,
         token: String,
         pairingCode: String? = nil,
+        wakePhone: WakeHandler? = nil,
+        pushTokenURL: URL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config/motomirror/fcm-token.txt"),
+        wakeGrace: TimeInterval = 45,
         log: @escaping Log = { _ in }
     ) {
         self.port = port
         self.token = token
         self.pairingCode = pairingCode
+        self.wakePhone = wakePhone
+        self.pushTokenURL = pushTokenURL
+        self.wakeGrace = wakeGrace
         self.log = log
     }
 
@@ -208,6 +233,10 @@ public final class CompanionRelay {
     }
 
     public func start() throws {
+        if let saved = try? String(contentsOf: pushTokenURL, encoding: .utf8) {
+            let token = saved.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !token.isEmpty { pushToken = token }
+        }
         let parameters = NWParameters.tcp
         parameters.allowLocalEndpointReuse = true
         let listener = try NWListener(
@@ -338,8 +367,14 @@ public final class CompanionRelay {
                 if let control = pending.removeValue(forKey: id) {
                     send(message, to: control)
                 }
+            case "pushToken":
+                if let token = message["token"] as? String, !token.isEmpty {
+                    storePushToken(token)
+                }
             case "ping":
-                send(["type": "pong"], to: peer)
+                var pong: [String: Any] = ["type": "pong"]
+                if let ts = message["ts"] { pong["ts"] = ts }
+                send(pong, to: peer)
             default:
                 break
             }
@@ -347,10 +382,18 @@ public final class CompanionRelay {
             switch type {
             case "command":
                 guard let phone else {
+                    // Offline unlock: wake the phone by push and queue the
+                    // command until it reconnects (P1+P2 integration).
+                    let cmd = message["cmd"] as? String ?? ""
+                    if cmd == "unlock", wakePhone != nil, pushToken != nil, queuedUnlock == nil {
+                        queueUnlock(message, control: peer)
+                        return
+                    }
                     var failure: [String: Any] = [
                         "type": "result", "ok": false,
                         "error": "No phone is connected to the relay."
                     ]
+                    if cmd == "unlock" { failure["error"] = offlineUnlockError() }
                     if let id = message["id"] { failure["id"] = id }
                     send(failure, to: peer)
                     return
@@ -359,12 +402,17 @@ public final class CompanionRelay {
                     pending[id] = peer
                 }
                 send(message, to: phone)
+            case "wake":
+                wakeRequested(from: peer)
             case "status":
                 var reply: [String: Any] = [
                     "type": "statusResult",
-                    "phoneConnected": phone != nil
+                    "phoneConnected": phone != nil,
+                    "pushTokenPresent": pushToken != nil,
+                    "unlockQueued": queuedUnlock != nil
                 ]
                 if let device = phone?.device { reply["device"] = device }
+                if let lastWakeConnectMs { reply["lastWakeConnectMs"] = lastWakeConnectMs * 1000 }
                 send(reply, to: peer)
             case "ping":
                 send(["type": "pong"], to: peer)
@@ -379,6 +427,9 @@ public final class CompanionRelay {
     private func hello(_ message: [String: Any], from peer: Peer) {
         let role = message["role"] as? String ?? "phone"
         let device = message["device"] as? [String: Any]
+        if let token = message["pushToken"] as? String, !token.isEmpty {
+            peer.pushToken = token
+        }
         // Legacy clients send the token itself; new ones answer a challenge.
         if let supplied = message["token"] as? String {
             guard CompanionJSON.secureEquals(supplied, token) else { return reject(peer) }
@@ -418,6 +469,19 @@ public final class CompanionRelay {
             peer.device = device
             let model = (device?["model"] as? String) ?? "Android"
             log("Phone connected: \(model)")
+            if let token = peer.pushToken, !token.isEmpty {
+                storePushToken(token)
+            }
+            if let wakeRequestedAt {
+                lastWakeConnectMs = Date().timeIntervalSince(wakeRequestedAt)
+                self.wakeRequestedAt = nil
+                log("Push-to-connected: \(Int(lastWakeConnectMs! * 1000)) ms")
+            }
+            if let queued = queuedUnlock {
+                queuedUnlock = nil
+                log("Forwarding queued unlock to reconnected phone")
+                send(queued.message, to: peer)
+            }
         } else {
             controls[ObjectIdentifier(peer)] = peer
             log("Control client connected")
@@ -451,9 +515,112 @@ public final class CompanionRelay {
         close(peer)
     }
 
+    // MARK: - Wake on push
+
+    private func offlineUnlockError() -> String {
+        if wakePhone == nil {
+            return "No phone is connected, and FCM wake is not configured on this relay " +
+                "(missing service-account key), so it cannot be woken."
+        }
+        if pushToken == nil {
+            return "No phone is connected, and the phone has not registered a push token yet."
+        }
+        if queuedUnlock != nil {
+            return "An unlock request is already queued waiting for the phone to wake."
+        }
+        return "No phone is connected to the relay."
+    }
+
+    private func storePushToken(_ token: String) {
+        pushToken = token
+        try? FileManager.default.createDirectory(
+            at: pushTokenURL.deletingLastPathComponent(), withIntermediateDirectories: true
+        )
+        try? Data(token.utf8).write(to: pushTokenURL, options: .atomic)
+    }
+
+    private func sendWakeNow() {
+        guard let wakePhone, let token = pushToken else { return }
+        wakeRequestedAt = Date()
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await wakePhone(token)
+                self.queue.async { self.log("Wake push sent") }
+            } catch {
+                self.queue.async { self.log("Wake push failed: \(error.localizedDescription)") }
+            }
+        }
+    }
+
+    private func wakeRequested(from peer: Peer) {
+        if phone != nil {
+            send(["type": "wakeResult", "ok": true, "alreadyConnected": true], to: peer)
+            return
+        }
+        guard wakePhone != nil, pushToken != nil else {
+            send([
+                "type": "wakeResult", "ok": false,
+                "error": offlineUnlockError()
+            ], to: peer)
+            return
+        }
+        wakeRequestedAt = Date()
+        // Reply after the send settles: FCM accepts (or errors) in ~1 s.
+        let token = pushToken ?? ""
+        let handler = wakePhone
+        let control = peer
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await handler?(token)
+                self.queue.async {
+                    self.send(["type": "wakeResult", "ok": true, "pushSent": true], to: control)
+                }
+            } catch {
+                self.queue.async {
+                    self.send([
+                        "type": "wakeResult", "ok": false,
+                        "error": error.localizedDescription
+                    ], to: control)
+                }
+            }
+        }
+    }
+
+    private func queueUnlock(_ message: [String: Any], control: Peer) {
+        let id = message["id"] as? String ?? UUID().uuidString.lowercased()
+        queuedUnlock = QueuedUnlock(message: message, control: control, id: id)
+        pending[id] = control
+        log("Phone offline; waking by push and queueing unlock")
+        sendWakeNow()
+        let grace = wakeGrace
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64((grace + 15) * 1_000_000_000))
+            self?.queue.async { self?.expireQueuedUnlock(id: id) }
+        }
+    }
+
+    private func expireQueuedUnlock(id: String) {
+        guard let queued = queuedUnlock, queued.id == id else { return }
+        queuedUnlock = nil
+        pending.removeValue(forKey: id)
+        log("Queued unlock timed out waiting for the phone to wake")
+        send([
+            "type": "result", "id": id, "ok": false,
+            "error": "timeout: phone did not wake and reconnect within \(Int(wakeGrace + 15))s of the push."
+        ], to: queued.control)
+    }
+
     private func send(_ object: [String: Any], to peer: Peer) {
         guard let data = try? CompanionJSON.line(object) else { return }
-        peer.connection.send(content: data, completion: .contentProcessed { _ in })
+        // A failed send to the phone means the peer is gone even if the
+        // socket has not noticed yet: drop it so pending commands fail
+        // fast instead of hanging until heartbeat staleness (90 s).
+        peer.connection.send(content: data, completion: .contentProcessed { [weak self, weak peer] error in
+            guard let self, let peer, error != nil else { return }
+            self.close(peer)
+        })
     }
 
     private func close(_ peer: Peer) {
@@ -641,6 +808,26 @@ public final class CompanionControlClient {
             throw MotoMirrorError.timeout(executable: "relay status")
         }
         return reply
+    }
+
+    /// Asks the relay to wake the phone by push. Returns the relay's
+    /// wakeResult object (ok / alreadyConnected / pushSent / error).
+    public static func wake(config: CompanionConfig, timeout: TimeInterval = 20) async throws -> [String: Any] {
+        let connection = LineConnection(host: config.host, port: UInt16(config.port))
+        try await connection.connect()
+        defer { connection.close() }
+        try await authenticate(connection, config: config)
+        try connection.send(["type": "wake"])
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            guard let line = await connection.nextLine(timeout: max(1, deadline.timeIntervalSinceNow)),
+                  let reply = try? CompanionJSON.object(from: Data(line.utf8))
+            else { break }
+            if reply["type"] as? String == "wakeResult" {
+                return reply
+            }
+        }
+        throw MotoMirrorError.timeout(executable: "relay wake")
     }
 
     public static func send(
