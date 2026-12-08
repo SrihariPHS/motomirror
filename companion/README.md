@@ -1,6 +1,6 @@
-# MotoMirror Companion
+# PocketDeck (companion app)
 
-An Android app that lets the MotoMirror relay (on the Mac) observe and drive
+An Android app that lets the PocketDeck relay (on the Mac) observe and drive
 this phone **without USB and without Wireless debugging**. The phone dials out
 to the relay, so there is no inbound port, and it works over Wi-Fi, a hotspot,
 or Tailscale from anywhere.

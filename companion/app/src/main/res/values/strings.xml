@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">MotoMirror Companion</string>
-    <string name="accessibility_label">MotoMirror phone control</string>
+    <string name="app_name">PocketDeck</string>
+    <string name="accessibility_label">PocketDeck phone control</string>
     <string name="accessibility_description">Lets your paired MotoMirror relay read the screen and perform taps, swipes, and text entry on this phone. Nothing is shared unless you configure a relay.</string>
-    <string name="notification_listener_label">MotoMirror notifications</string>
-    <string name="channel_name">Companion connection</string>
-    <string name="channel_description">Keeps the phone reachable by your MotoMirror relay.</string>
+    <string name="notification_listener_label">PocketDeck notifications</string>
+    <string name="channel_name">PocketDeck connection</string>
+    <string name="channel_description">Keeps the phone reachable by your PocketDeck relay.</string>
 </resources>

@@ -10,9 +10,9 @@ class BootReceiver : BroadcastReceiver() {
         val settings = SettingsStore(context)
         if (!settings.autoStart || !settings.wantsConnection) return
         val service = Intent(context, CompanionService::class.java)
-        // With a push token registered, boot only needs a short-lived
-        // connection; later wakes come from FCM. Without one, keep the
-        // persistent connection so the phone stays reachable at all.
+        // Every boot start is short-lived (service default): connect,
+        // serve briefly, then stop to zero idle. Later wakes come from
+        // FCM when a push token is registered.
         if (settings.pushToken.isNotEmpty()) {
             service.putExtra(CompanionService.EXTRA_IDLE_MINUTES, 5)
         }

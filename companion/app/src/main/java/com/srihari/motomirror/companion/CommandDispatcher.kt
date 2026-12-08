@@ -180,7 +180,7 @@ class CommandDispatcher(private val context: Context) {
                     // Fall back to clipboard + ACTION_PASTE, which also handles
                     // editors that refuse ACTION_SET_TEXT.
                     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    clipboard.setPrimaryClip(ClipData.newPlainText("MotoMirror", text))
+                    clipboard.setPrimaryClip(ClipData.newPlainText("PocketDeck", text))
                     if (!svc.paste()) throw IllegalStateException("No focused editable field.")
                 }
                 JSONObject().put("typed", text.length)
@@ -189,7 +189,7 @@ class CommandDispatcher(private val context: Context) {
                 val text = args.optString("text")
                 if (text.isEmpty()) throw IllegalArgumentException("text is required")
                 val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                clipboard.setPrimaryClip(ClipData.newPlainText("MotoMirror", text))
+                clipboard.setPrimaryClip(ClipData.newPlainText("PocketDeck", text))
                 if (!requireService(service).paste()) {
                     throw IllegalStateException("No focused editable field.")
                 }
@@ -311,8 +311,8 @@ class CommandDispatcher(private val context: Context) {
                     "(Allow agents to request unlock is off)"
             )
         }
-        val reason = args.optString("reason", "MotoMirror agent").takeIf { it.isNotEmpty() }
-            ?: "MotoMirror agent"
+        val reason = args.optString("reason", "PocketDeck agent").takeIf { it.isNotEmpty() }
+            ?: "PocketDeck agent"
         val timeoutSeconds = args.optInt("timeoutSeconds", args.optInt("timeout", 120))
             .coerceIn(10, 600)
         val grantMinutes = args.optInt("grantMinutes", 30).coerceIn(1, 24 * 60)
@@ -645,7 +645,7 @@ class CommandDispatcher(private val context: Context) {
         val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         return when (args.optString("action", "get")) {
             "set" -> {
-                manager.setPrimaryClip(ClipData.newPlainText("MotoMirror", args.optString("text")))
+                manager.setPrimaryClip(ClipData.newPlainText("PocketDeck", args.optString("text")))
                 JSONObject().put("set", true)
             }
             else -> {
@@ -694,7 +694,7 @@ class CommandDispatcher(private val context: Context) {
 
     private fun requireService(service: PhoneAccessibilityService?): PhoneAccessibilityService =
         service ?: throw IllegalStateException(
-            "Accessibility service is off. Enable MotoMirror phone control in Settings > Accessibility."
+            "Accessibility service is off. Enable PocketDeck phone control in Settings > Accessibility."
         )
 }
 

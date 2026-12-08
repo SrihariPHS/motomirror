@@ -60,7 +60,7 @@ class UnlockActivity : Activity() {
         )
         consent = ConsentStore(this)
 
-        val reason = intent.getStringExtra(EXTRA_REASON) ?: "MotoMirror agent"
+        val reason = intent.getStringExtra(EXTRA_REASON) ?: "PocketDeck agent"
         val grantMinutes = intent.getIntExtra(EXTRA_GRANT_MINUTES, 30).coerceIn(1, 24 * 60)
         val timeoutSeconds = intent.getIntExtra(EXTRA_TIMEOUT_SECONDS, 120).coerceIn(10, 600)
         val consentAlreadyGranted = intent.getBooleanExtra(EXTRA_CONSENT_GRANTED, false)
@@ -160,7 +160,7 @@ class UnlockActivity : Activity() {
         statusText.text = "Confirm your screen lock to continue."
         if (keyguard.isDeviceSecure) {
             val confirm = keyguard.createConfirmDeviceCredentialIntent(
-                "Unlock MotoMirror",
+                "Unlock PocketDeck",
                 "Confirm your screen lock so your agent can continue."
             )
             if (confirm != null) {

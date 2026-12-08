@@ -15,11 +15,11 @@ import android.os.Looper
 /**
  * Foreground service owning the relay connection.
  *
- * Started two ways:
- *  - from the app UI / boot: persistent for the session (idleMinutes = 0).
- *  - from a wake push: short-lived. It connects, does its work, and stops
- *    itself after [EXTRA_IDLE_MINUTES] without a command (or 90 s if it
- *    never connects), so an idle phone runs no service at all.
+ * Every start is short-lived by default: the service connects, does its
+ * work, and stops itself after [EXTRA_IDLE_MINUTES] without a command
+ * (or 90 s if it never connects). Standby is therefore genuinely zero —
+ * no socket, no timer, no wakelock. A wake push, boot, or opening the
+ * app revives it. (EXTRA_IDLE_MINUTES=0 opts back into persistence.)
  */
 class CompanionService : Service() {
     private var relay: RelayClient? = null
@@ -64,14 +64,19 @@ class CompanionService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        idleMinutes = intent?.getIntExtra(EXTRA_IDLE_MINUTES, 0) ?: 0
+        // Zero-idle by default: every start is short-lived unless a caller
+        // explicitly passes EXTRA_IDLE_MINUTES=0. The service stops itself
+        // after the idle window; FCM/boot/app relaunch revives it. While
+        // stopped there is no socket, no timer, no wakelock — nothing.
+        idleMinutes = intent?.getIntExtra(EXTRA_IDLE_MINUTES, DEFAULT_IDLE_MINUTES)
+            ?: DEFAULT_IDLE_MINUTES
         startInForeground()
         if (relay == null) {
             val settings = SettingsStore(this)
             relay = RelayClient(this, settings, CommandDispatcher(this)).also { it.start() }
             ticker.postDelayed(tick, 15_000)
         }
-        return if (idleMinutes > 0) START_NOT_STICKY else START_STICKY
+        return START_NOT_STICKY
     }
 
     private fun startInForeground() {
@@ -107,6 +112,7 @@ class CompanionService : Service() {
         const val CHANNEL_ID = "companion"
         const val NOTIFICATION_ID = 1
         const val EXTRA_IDLE_MINUTES = "idleMinutes"
+        const val DEFAULT_IDLE_MINUTES = 5
 
         @Volatile
         var running = false

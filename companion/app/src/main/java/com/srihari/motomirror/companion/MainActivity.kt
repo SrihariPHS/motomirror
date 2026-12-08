@@ -95,7 +95,7 @@ class MainActivity : Activity() {
             setPadding(dp(20), dp(20), dp(20), dp(28))
         }
         column.addView(TextView(this).apply {
-            text = "MotoMirror Companion"
+            text = "PocketDeck"
             textSize = 26f
         })
         column.addView(TextView(this).apply {

@@ -56,7 +56,7 @@ public enum CompanionAuth {
 }
 
 public enum CompanionHeartbeat {
-    public static let timeout: TimeInterval = 90
+    public static let timeout: TimeInterval = 150
 
     public static func isStale(
         lastSeen: Date,
@@ -265,7 +265,7 @@ public final class CompanionRelay {
         // time. Ping it and drop it when it stops answering, so "connected"
         // never lies and the next reconnect can take over.
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + 30, repeating: 30)
+        timer.schedule(deadline: .now() + 60, repeating: 60)
         timer.setEventHandler { [weak self] in self?.heartbeatFired() }
         timer.resume()
         heartbeat = timer

@@ -81,8 +81,11 @@ final class CompanionTests: XCTestCase {
         XCTAssertFalse(
             CompanionHeartbeat.isStale(lastSeen: now.addingTimeInterval(-10), now: now)
         )
-        XCTAssertTrue(
+        XCTAssertFalse(
             CompanionHeartbeat.isStale(lastSeen: now.addingTimeInterval(-91), now: now)
+        )
+        XCTAssertTrue(
+            CompanionHeartbeat.isStale(lastSeen: now.addingTimeInterval(-151), now: now)
         )
         XCTAssertFalse(
             CompanionHeartbeat.isStale(

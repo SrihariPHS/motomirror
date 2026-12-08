@@ -308,7 +308,9 @@ class RelayClient(
 
     private fun serve(connection: Attempt) {
         socket = connection.socket
-        connection.socket.soTimeout = 15_000
+        // Long read timeout: idle chatter is a ping at most every 45 s, and
+        // only while a session window is open (standby service is stopped).
+        connection.socket.soTimeout = 45_000
         liveTransport = connection.candidate.transport
         liveHost = connection.candidate.host
         livePort = connection.candidate.port
