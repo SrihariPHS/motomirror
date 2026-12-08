@@ -70,6 +70,13 @@ public struct FCMServiceAccount: Codable, Equatable, Sendable {
                 "Add the Firebase service-account JSON there to enable wake-on-push."
             )
         }
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+           let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue, mode & 0o077 != 0 {
+            throw MotoMirrorError.invalidInput(
+                "FCM service-account key at \(url.path) is accessible by group/others " +
+                "(mode \(String(mode, radix: 8))). Run: chmod 600 \(url.path)"
+            )
+        }
         let data = try Data(contentsOf: url)
         let account = try JSONDecoder().decode(FCMServiceAccount.self, from: data)
         guard account.type == "service_account", !account.projectID.isEmpty,

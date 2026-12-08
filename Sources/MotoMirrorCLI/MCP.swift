@@ -64,10 +64,11 @@ enum MCP {
                 let result = try await toolbox.call(name, arguments: arguments)
                 var content: [[String: Any]] = []
                 if let image = result.imageBase64 {
+                    let isJPEG = image.hasPrefix("/9j/")
                     content.append([
                         "type": "image",
                         "data": image,
-                        "mimeType": "image/png"
+                        "mimeType": isJPEG ? "image/jpeg" : "image/png"
                     ])
                 }
                 content.append(["type": "text", "text": result.text])

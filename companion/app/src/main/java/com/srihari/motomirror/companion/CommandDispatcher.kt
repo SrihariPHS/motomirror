@@ -84,11 +84,13 @@ class CommandDispatcher(private val context: Context) {
             lastCommandAtMs = System.currentTimeMillis()
             response.put("ok", false).put("error", "timed out (native call cancelled)")
         } catch (error: ExecutionException) {
+            lastCommandAtMs = System.currentTimeMillis()
             val cause = error.cause
             response.put(
                 "ok", false
             ).put("error", cause?.message ?: cause?.javaClass?.simpleName ?: "failed")
         } catch (error: Exception) {
+            lastCommandAtMs = System.currentTimeMillis()
             response.put("ok", false)
                 .put("error", error.message ?: error.javaClass.simpleName)
         }
@@ -96,7 +98,7 @@ class CommandDispatcher(private val context: Context) {
 
     private fun timeoutMillis(command: String, args: JSONObject): Long = when (command) {
         // Unlock waits on a human: outlive the prompt by a grace margin.
-        "unlock" -> (args.optInt("timeoutSeconds", args.optInt("timeout", 120))
+        "unlock", "unlockRequest" -> (args.optInt("timeoutSeconds", args.optInt("timeout", 120))
             .coerceIn(10, 600) + 15) * 1000L
         "act" -> 130_000
         "wait" -> (args.optLong("timeout", 15).coerceIn(1, 300) + 10) * 1000L
@@ -666,7 +668,8 @@ class CommandDispatcher(private val context: Context) {
         }
         val stream = ByteArrayOutputStream()
         val encoding = if (format == "png") Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
-        bitmap.compress(encoding, if (format == "png") 100 else 85, stream)
+        val quality = args.optInt("quality", 85).coerceIn(1, 100)
+        bitmap.compress(encoding, if (format == "png") 100 else quality, stream)
         val bytes = stream.toByteArray()
         val payload = JSONObject()
             .put("width", bitmap.width)

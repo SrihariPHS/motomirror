@@ -110,6 +110,8 @@ class RelayClient(
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var discovered: Pair<String, Int>? = null
 
+    @Volatile private var lastReadAtMs: Long = 0
+
     @Volatile private var sessionKey: SecretKeySpec? = null
     @Volatile private var activeNetwork: Network? = null
 
@@ -120,6 +122,7 @@ class RelayClient(
     @Volatile private var liveRttMs: Long = 0
     @Volatile private var liveRttAtMs: Long = 0
     @Volatile private var backoffMs: Long = 1_000L
+    @Volatile private var serveConnectedOnce: Boolean = false
     @Volatile private var liveWakeMs: Long = 0
 
     fun start() {
@@ -194,7 +197,10 @@ class RelayClient(
                 backoff = 1_000L
                 lastFailure = null
             } catch (error: Exception) {
-                backoff = backoffMs
+                if (serveConnectedOnce) {
+                    backoff = 1_000L
+                    serveConnectedOnce = false
+                }
                 lastFailure = "${error.message ?: error.javaClass.simpleName}"
             } finally {
                 try {
@@ -365,9 +371,9 @@ class RelayClient(
             if (liveWakeMs > 0) settings.lastWakeMs = liveWakeMs
             settings.pendingWakeAtMs = 0
         }
-        // Successful connect resets reconnect backoff (serve() always
-        // throws on exit, so resetting after serve() was unreachable).
-        backoffMs = 1_000L
+        // Successful connect: the loop resets its backoff from this flag
+        // (serve() always throws on exit, so post-serve reset was dead code).
+        serveConnectedOnce = true
         MotoMirrorMessagingService.releasePendingWakeLock()
         publish(State.CONNECTED, "Connected", host = liveHost, port = livePort)
         val reader = connection.reader
@@ -392,6 +398,7 @@ class RelayClient(
                 continue
             } ?: break
             missedPings = 0
+            lastReadAtMs = System.currentTimeMillis()
             val message = try {
                 decodeLine(line)
             } catch (_: Exception) {
@@ -447,8 +454,8 @@ class RelayClient(
                     .put("accessibility", PhoneAccessibilityService.isRunning())
             )
             .put("capabilities", org.json.JSONArray(capabilities))
-        val pushToken = settings.pushToken
-        if (pushToken.isNotEmpty()) message.put("pushToken", pushToken)
+        // Push token is NOT sent in hello (plaintext fingerprint leak);
+        // serve() re-registers it encrypted right after the handshake.
         return message
     }
 
@@ -587,11 +594,23 @@ class RelayClient(
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 // Ignore the initial callback for the network we are already
-                // connected on (it would strand long-running commands);
-                // act when the default network actually changes.
+                // connected on (it would strand long-running commands).
                 val previous = activeNetwork
                 activeNetwork = network
-                if (latestStatus.state == State.CONNECTED && network == previous) return
+                if (network == previous) return
+                if (latestStatus.state == State.CONNECTED) {
+                    // Screen-wake/Wi-Fi ramp also fires onAvailable with a
+                    // fresh handle while traffic is flowing fine. Only tear
+                    // down if the socket stays silent for 10 s afterwards.
+                    val seenAt = lastReadAtMs
+                    Thread {
+                        try { Thread.sleep(10_000) } catch (_: InterruptedException) {}
+                        if (running && latestStatus.state == State.CONNECTED && lastReadAtMs == seenAt) {
+                            retryNow()
+                        }
+                    }.apply { isDaemon = true }.start()
+                    return
+                }
                 retryNow()
             }
 

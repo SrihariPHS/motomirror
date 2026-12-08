@@ -54,8 +54,8 @@ motomirrorctl companion state                 # verify the screen changed
 ```
 
 - `#N` (`--index N`) and `e{N+1}` (`--eid e12`) target that element in the
-  *last snapshot the phone took* (by `state`/`snapshot`/`act`), resolved
-  on-device — plus `--text`, `--id`, `--desc`, or `--x/--y` selectors.
+  *last explicit `state`/`snapshot` the phone took*, resolved on-device —
+  plus `--text`, `--id`, `--desc`, or `--x/--y` selectors.
   Re-read state after every action; if the screen changed since, an
   index/eid may hit the wrong element or error "take a snapshot first".
 - Password fields are redacted before they leave the phone. Never ask to
@@ -75,8 +75,8 @@ motomirrorctl companion act --file /tmp/actions.json
 Result: per-action ok/error (stops at first failure) plus `changed` —
 package before/after, element counts, and labels that appeared/gone.
 A batch that failed part-way exits non-zero (CLI) / `isError` (MCP).
-Pass `--timeout 140` for long batches (default client timeout is 30 s;
-the phone allows 130 s). `unlock`/`shutdown` are not allowed inside a
+The CLI/MCP client timeout is raised automatically for batches
+(phone allows 130 s). `unlock`/`shutdown` are not allowed inside a
 batch — run them as their own calls.
 If `changed.summary` does not say what you expected, take a fresh `state`
 before acting again. Do not fire blind tap sequences through screens you
@@ -204,7 +204,8 @@ vs ≈4 s) and works with the phone away from the Mac (LAN/Tailscale + FCM wake)
   to accessibility, or the screen changed under you.
 - `unauthorized` (adb) — unlock the phone and accept the USB-debugging
   prompt. Companion path does not need USB debugging at all.
-- Slow/failing connects — `companion benchmark`: LAN app RTT should be
-  single-digit ms (relay-measured `lastCommandRttMs` in `companion status`);
+- Slow/failing connects — `companion benchmark` (per-address rows are
+  Mac→own-address TCP connects; the `phone` line is the phone path and now
+  includes relay-measured command RTT): LAN should be single-digit ms.
   Tailscale needs the phone app signed in and on (the companion home
   screen has a one-tap button that opens Tailscale).

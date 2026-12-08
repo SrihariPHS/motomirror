@@ -62,7 +62,7 @@ enum CompanionCLI {
         let options = try CommandOptions(
             arguments,
             valueOptions: ["port", "token", "host", "advertise", "pairing-code"],
-            flagOptions: ["json"]
+            flagOptions: ["json", "bind-any"]
         )
         let port = try options.integer("port", default: 8765)
         guard (1...65535).contains(port) else {
@@ -90,9 +90,20 @@ enum CompanionCLI {
         // Migration: phones paired before scoping hold the master token;
         // the relay dual-accepts it for the phone role (see Companion.swift)
         // until the phone re-pairs and receives the scoped credential.
-        let phoneToken = CompanionConfig.load()?.phoneToken ?? CompanionJSON.token()
+        let existingConfig = CompanionConfig.load()
+        let phoneToken = existingConfig?.phoneToken ?? CompanionJSON.token()
+        // Legacy fallback (master token accepted for phone role) stays on
+        // only until a phone pairs and receives the scoped credential.
+        let legacyFallback = !(existingConfig?.phoneScopedIssued ?? false)
         let relay = CompanionRelay(
             port: UInt16(port), token: token, phoneToken: phoneToken,
+            allowLegacyPhoneToken: legacyFallback,
+            onPhoneTokenIssued: {
+                guard var current = CompanionConfig.load() else { return }
+                current.phoneScopedIssued = true
+                try? current.save()
+            },
+            restrictBindToPrivateInterfaces: !options.flags.contains("bind-any"),
             pairingCode: pairingCode,
             wakePhone: wakePhone,
             log: { message in writeStandardError(message) }
@@ -253,6 +264,14 @@ enum CompanionCLI {
             }
         }
         var phoneInfo: [String: Any] = [:]
+        var relayRttMs: Double?
+        if let session = try? await CompanionControlClient.Session.connect(config: config) {
+            if let status = try? await session.status(),
+               let rtt = status["lastCommandRttMs"] as? Double {
+                relayRttMs = rtt
+            }
+            session.close()
+        }
         if let info = try? await CompanionControlClient.send(
             CompanionCommand(cmd: "deviceInfo"), config: config, timeout: 15
         ), info.ok {
@@ -262,15 +281,18 @@ enum CompanionCLI {
                 let rtt = phoneInfo["rttMs"] as? Int ?? 0
                 let connect = phoneInfo["connectMs"] as? Int ?? 0
                 let wakeMs = phoneInfo["pushWakeMs"] as? Int ?? 0
+                let relayRttText = relayRttMs.map { ", relay cmd rtt \(String(format: "%.1f", $0)) ms" } ?? ""
                 writeStandardOutput(
                     "phone\ttransport \(transport) via \(phoneInfo["relayHost"] as? String ?? "?"):" +
-                    "\(phoneInfo["relayPort"] as? Int ?? 0)\trtt \(rtt) ms, connect \(connect) ms" +
+                    "\(phoneInfo["relayPort"] as? Int ?? 0)\trtt \(rtt) ms (idle-probe), connect \(connect) ms" +
+                    relayRttText +
                     (wakeMs > 0 ? ", last push wake \(wakeMs) ms" : "")
                 )
             }
         }
         if options.flags.contains("json") {
-            let payload: [String: Any] = ["connects": rows, "phone": phoneInfo]
+            var payload: [String: Any] = ["connects": rows, "phone": phoneInfo]
+            if let relayRttMs { payload["relayCommandRttMs"] = relayRttMs }
             let data = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys])
             writeStandardOutput(String(decoding: data, as: UTF8.self))
         }

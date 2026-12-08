@@ -13,6 +13,12 @@ import org.json.JSONObject
  * biometric) still happens every time, and nothing here ever sees it.
  */
 class ConsentStore(context: Context) {
+    companion object {
+        // Shared across instances: callers construct fresh ConsentStores,
+        // so an instance lock would not actually exclude anyone.
+        private val LOCK = Object()
+    }
+
     private val prefs: SharedPreferences =
         context.getSharedPreferences("unlock_consent", Context.MODE_PRIVATE)
 
@@ -24,10 +30,8 @@ class ConsentStore(context: Context) {
         get() = prefs.getInt("grantMinutes", 0)
         set(value) { prefs.edit().putInt("grantMinutes", value).apply() }
 
-    private val storeLock = Object()
-
     /** True while a previously approved grant is still in its window. */
-    fun grantActive(nowMs: Long = System.currentTimeMillis()): Boolean = synchronized(storeLock) { grantActiveLocked(nowMs) }
+    fun grantActive(nowMs: Long = System.currentTimeMillis()): Boolean = synchronized(LOCK) { grantActiveLocked(nowMs) }
 
     private fun grantActiveLocked(nowMs: Long): Boolean {
         val until = grantUntilMs
@@ -42,14 +46,14 @@ class ConsentStore(context: Context) {
     }
 
     fun setGrant(minutes: Int, nowMs: Long = System.currentTimeMillis()) {
-        synchronized(storeLock) {
+        synchronized(LOCK) {
             grantMinutes = minutes
             grantUntilMs = nowMs + minutes * 60_000L
         }
     }
 
     fun record(event: String, detail: String = "", minutes: Int = 0) {
-        synchronized(storeLock) { recordLocked(event, detail, minutes) }
+        synchronized(LOCK) { recordLocked(event, detail, minutes) }
     }
 
     private fun recordLocked(event: String, detail: String = "", minutes: Int = 0) {

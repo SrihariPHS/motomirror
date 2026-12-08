@@ -1,3 +1,4 @@
+import CommonCrypto
 import CryptoKit
 import Foundation
 import Network
@@ -9,8 +10,11 @@ import Network
 /// identify themselves with a `hello` line that carries the shared token.
 public enum CompanionJSON {
     public static func line(_ object: [String: Any]) throws -> Data {
-        let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
-        return data + Data([0x0A])
+        try lineNoNewline(object) + Data([0x0A])
+    }
+
+    public static func lineNoNewline(_ object: [String: Any]) throws -> Data {
+        try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
     }
 
     public static func object(from line: Data) throws -> [String: Any] {
@@ -83,6 +87,22 @@ public enum CompanionAuth {
         combined.append(sealed.ciphertext)
         combined.append(sealed.tag)
         return combined.base64EncodedString()
+    }
+
+    /// PBKDF2-HMAC-SHA256 stretching for the 6-digit pairing code, so a
+    /// captured pairing exchange cannot be brute-forced offline cheaply.
+    static func pairingDerivedKey(code: String, clientNonce: String, serverNonce: String) -> SymmetricKey {
+        var derived = [UInt8](repeating: 0, count: 32)
+        let salt = Data("\(clientNonce):\(serverNonce)".utf8)
+        let status = CCKeyDerivationPBKDF(
+            CCPBKDFAlgorithm(kCCPBKDF2),
+            code, code.utf8.count,
+            salt.withUnsafeBytes { $0.baseAddress!.assumingMemoryBound(to: UInt8.self) }, salt.count,
+            CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256), 200_000,
+            &derived, derived.count
+        )
+        precondition(status == errSecSuccess, "PBKDF2 failed")
+        return SymmetricKey(data: Data(derived))
     }
 
     /// Decrypts a base64(nonce || ciphertext+tag) payload.
@@ -176,12 +196,17 @@ public struct CompanionConfig: Codable, Equatable, Sendable {
     /// token does not yield control-client access. Nil on old configs;
     /// `serve` generates and persists one.
     public var phoneToken: String?
+    /// True once a phone has actually paired and received the scoped
+    /// credential. Until then the relay accepts the legacy master token
+    /// for the phone role (migration fallback, logged).
+    public var phoneScopedIssued: Bool?
 
-    public init(host: String, port: Int = 8765, token: String, phoneToken: String? = nil) {
+    public init(host: String, port: Int = 8765, token: String, phoneToken: String? = nil, phoneScopedIssued: Bool? = nil) {
         self.host = host
         self.port = port
         self.token = token
         self.phoneToken = phoneToken
+        self.phoneScopedIssued = phoneScopedIssued
     }
 
     /// Token accepted for a role ("phone" uses the scoped credential).
@@ -209,8 +234,13 @@ public struct CompanionConfig: Codable, Equatable, Sendable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(self)
+        if !FileManager.default.fileExists(atPath: url.path) {
+            guard FileManager.default.createFile(
+                atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600]
+            ) else { throw MotoMirrorError.parseFailure("Could not create config file at \(url.path)") }
+        }
         try data.write(to: url, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 }
 
@@ -233,6 +263,7 @@ public final class CompanionRelay {
         var pushToken: String?
         var sessionKey: SymmetricKey?
         var sessionToken: String?
+        var pairServerNonce: String?
         var pairAttempts = 0
         var lastSeen = Date()
 
@@ -284,11 +315,21 @@ public final class CompanionRelay {
     private var wakeRequestedAt: Date?
     private var lastWakeConnectMs: TimeInterval?
     private var queuedUnlock: QueuedUnlock?
+    private var legacyFallbackEnabled: Bool
+    private let onPhoneTokenIssued: PhoneTokenIssuedHandler?
+    private let restrictBind: Bool
+
+    /// Called once a phone successfully pairs (serve persists the flag
+    /// that retires the legacy master-token fallback for the phone role).
+    public typealias PhoneTokenIssuedHandler = @Sendable () -> Void
 
     public init(
         port: UInt16,
         token: String,
         phoneToken: String? = nil,
+        allowLegacyPhoneToken: Bool = false,
+        onPhoneTokenIssued: PhoneTokenIssuedHandler? = nil,
+        restrictBindToPrivateInterfaces: Bool = true,
         pairingCode: String? = nil,
         wakePhone: WakeHandler? = nil,
         pushTokenURL: URL = FileManager.default.homeDirectoryForCurrentUser
@@ -299,6 +340,9 @@ public final class CompanionRelay {
         self.port = port
         self.token = token
         self.phoneToken = phoneToken ?? token
+        self.legacyFallbackEnabled = allowLegacyPhoneToken
+        self.onPhoneTokenIssued = onPhoneTokenIssued
+        self.restrictBind = restrictBindToPrivateInterfaces
         self.pairingCode = pairingCode
         self.wakePhone = wakePhone
         self.pushTokenURL = pushTokenURL
@@ -381,6 +425,13 @@ public final class CompanionRelay {
         peers[ObjectIdentifier(peer)] = peer
         connection.stateUpdateHandler = { [weak self, weak peer] state in
             guard let self, let peer else { return }
+            if case .ready = state, restrictBind,
+               let endpoint = connection.currentPath?.localEndpoint,
+               !Self.isAllowedLocalEndpoint(endpoint) {
+                self.log("Refused connection arriving on non-private interface \(endpoint)")
+                self.close(peer)
+                return
+            }
             if case .failed = state { self.close(peer) }
             if case .cancelled = state { self.close(peer) }
         }
@@ -440,6 +491,7 @@ public final class CompanionRelay {
             switch type {
             case "hello": hello(message, from: peer)
             case "auth": authenticate(message, from: peer)
+            case "pairHello": pairHello(message, from: peer)
             case "pair": pair(message, from: peer)
             default:
                 send(["type": "error", "error": "Say hello first"], to: peer)
@@ -480,7 +532,7 @@ public final class CompanionRelay {
                     // Offline unlock: wake the phone by push and queue the
                     // command until it reconnects (P1+P2 integration).
                     let cmd = message["cmd"] as? String ?? ""
-                    if cmd == "unlock", wakePhone != nil, pushToken != nil, queuedUnlock == nil {
+                    if (cmd == "unlock" || cmd == "unlockRequest"), wakePhone != nil, pushToken != nil, queuedUnlock == nil {
                         queueUnlock(message, control: peer)
                         return
                     }
@@ -488,7 +540,7 @@ public final class CompanionRelay {
                         "type": "result", "ok": false,
                         "error": "No phone is connected to the relay."
                     ]
-                    if cmd == "unlock" { failure["error"] = offlineUnlockError() }
+                    if cmd == "unlock" || cmd == "unlockRequest" { failure["error"] = offlineUnlockError() }
                     if let id = message["id"] { failure["id"] = id }
                     send(failure, to: peer)
                     return
@@ -544,7 +596,7 @@ public final class CompanionRelay {
             "type": "challenge", "nonce": serverNonce,
             "proof": CompanionAuth.serverProof(token: token(forRole: role), clientNonce: clientNonce, serverNonce: serverNonce)
         ]
-        if role == "phone", phoneToken != token {
+        if role == "phone", legacyFallbackEnabled, phoneToken != token {
             // Migration: a pre-scoping phone proves with the master token.
             challenge["proofLegacy"] = CompanionAuth.serverProof(
                 token: token, clientNonce: clientNonce, serverNonce: serverNonce
@@ -564,7 +616,7 @@ public final class CompanionRelay {
         )
         if CompanionJSON.secureEquals(proof, primary) {
             peer.sessionToken = token(forRole: role)
-        } else if role == "phone", phoneToken != token,
+        } else if role == "phone", legacyFallbackEnabled, phoneToken != token,
                   CompanionJSON.secureEquals(
                     proof,
                     CompanionAuth.proof(token: token, serverNonce: serverNonce, clientNonce: clientNonce, role: role)
@@ -622,8 +674,52 @@ public final class CompanionRelay {
         }
     }
 
+    /// Loopback, RFC1918 and CGNAT (tailnet) local endpoints only.
+    private static func isAllowedLocalEndpoint(_ endpoint: NWEndpoint) -> Bool {
+        guard case .hostPort(let host, _) = endpoint else { return false }
+        let text: String
+        switch host {
+        case .ipv4(let address): text = address.debugDescription
+        case .ipv6(let address): text = address.debugDescription
+        case .name(let name, _): text = name
+        @unknown default: return false
+        }
+        if text == "localhost" || text == "::1" || text.hasPrefix("127.") { return true }
+        let parts = text.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4 else { return false }
+        if parts[0] == 192 && parts[1] == 168 { return true }
+        if parts[0] == 10 { return true }
+        if parts[0] == 172 && (16...31).contains(parts[1]) { return true }
+        if text.hasPrefix("100.") && (64...127).contains(parts[1]) { return true }
+        return false
+    }
+
+    private func pairHello(_ message: [String: Any], from peer: Peer) {
+        guard let pairingCode, !pairingCode.isEmpty,
+              let clientNonce = message["nonce"] as? String, !clientNonce.isEmpty
+        else {
+            send(["type": "pairError", "error": "Pairing is not enabled on this relay."], to: peer)
+            close(peer)
+            return
+        }
+        if let expiry = pairingExpiresAt, Date() > expiry {
+            send(["type": "pairError", "error": "Pairing code expired. Restart the relay for a new one."], to: peer)
+            close(peer)
+            return
+        }
+        let serverNonce = CompanionJSON.token()
+        peer.pairServerNonce = serverNonce
+        peer.clientNonce = clientNonce
+        let derived = CompanionAuth.pairingDerivedKey(code: pairingCode, clientNonce: clientNonce, serverNonce: serverNonce)
+        let proofData = HMAC<SHA256>.authenticationCode(for: Data("pair-relay-proof".utf8), using: derived)
+        let proof = proofData.map { String(format: "%02x", $0) }.joined()
+        send(["type": "pairChallenge", "nonce": serverNonce, "proof": proof], to: peer)
+    }
+
     /// One short code pairs a phone without typing a host, port, or token.
-    /// The relay only offers this until the code is used or too many tries fail.
+    /// The code is verified inside an encrypted exchange whose key comes
+    /// from the code itself: a rogue responder without the code can
+    /// neither prove itself nor harvest the issued phone token.
     private func pair(_ message: [String: Any], from peer: Peer) {
         guard let pairingCode, !pairingCode.isEmpty else {
             send(["type": "pairError", "error": "Pairing is not enabled on this relay."], to: peer)
@@ -643,9 +739,8 @@ public final class CompanionRelay {
         lastPairAttemptAt = Date()
         pairingAttemptsTotal += 1
         peer.pairAttempts += 1
-        let supplied = message["code"] as? String ?? ""
-        guard CompanionJSON.secureEquals(supplied, pairingCode) else {
-            send(["type": "pairError", "error": "Wrong pairing code."], to: peer)
+        func fail(_ text: String) {
+            send(["type": "pairError", "error": text], to: peer)
             if pairingAttemptsTotal >= 10 {
                 self.pairingCode = nil
                 log("Pairing code invalidated after too many attempts")
@@ -653,18 +748,47 @@ public final class CompanionRelay {
             } else if peer.pairAttempts >= 3 {
                 close(peer)
             }
-            return
+        }
+        guard let serverNonce = peer.pairServerNonce, let clientNonce = peer.clientNonce,
+              let data = message["data"] as? String
+        else {
+            return fail("Start pairing with pairHello first.")
+        }
+        let derived = CompanionAuth.pairingDerivedKey(code: pairingCode, clientNonce: clientNonce, serverNonce: serverNonce)
+        let sessionKey = SymmetricKey(data: Data(HMAC<SHA256>.authenticationCode(for: Data("pair-session".utf8), using: derived)))
+        guard let plain = try? CompanionAuth.open(data, key: sessionKey),
+              let inner = try? CompanionJSON.object(from: plain),
+              let supplied = inner["code"] as? String,
+              CompanionJSON.secureEquals(supplied, pairingCode)
+        else {
+            return fail("Wrong pairing code.")
         }
         log("Paired a phone with the pairing code")
         self.pairingCode = nil  // one-time code
-        // Hand out the phone-scoped credential, never the master token.
-        send(["type": "paired", "token": phoneToken], to: peer)
+        legacyFallbackEnabled = false // scoped credential issued; retire fallback
+        onPhoneTokenIssued?()
+        guard let replyData = try? CompanionAuth.seal(
+            CompanionJSON.lineNoNewline(["token": phoneToken]), key: sessionKey
+        ) else { return }
+        send(["type": "paired", "data": replyData], to: peer)
     }
 
     private func reject(_ peer: Peer) {
         log("Rejected a connection with a bad token")
-        send(["type": "error", "error": "Bad token"], to: peer)
-        close(peer)
+        sendThenClose(["type": "error", "error": "Bad token"], to: peer)
+    }
+
+    /// Sends a final message and closes only after it has actually been
+    /// handed to the transport (immediate cancel can discard async sends).
+    private func sendThenClose(_ object: [String: Any], to peer: Peer) {
+        guard let data = try? CompanionJSON.line(object) else {
+            close(peer)
+            return
+        }
+        peer.connection.send(content: data, completion: .contentProcessed { [weak self, weak peer] _ in
+            guard let self, let peer else { return }
+            self.queue.async { self.close(peer) }
+        })
     }
 
     // MARK: - Wake on push
@@ -863,6 +987,7 @@ public final class CompanionControlClient {
         var buffer = Data()
         var lines: [String] = []
         var waiter: CheckedContinuation<String?, Never>?
+        var waiterID: UUID?
         var closed = false
         var sessionKey: SymmetricKey?
 
@@ -925,19 +1050,31 @@ public final class CompanionControlClient {
             while let newline = buffer.firstIndex(of: 0x0A) {
                 var line = String(decoding: buffer[buffer.startIndex..<newline], as: UTF8.self)
                 buffer.removeSubrange(buffer.startIndex...newline)
-                if let sessionKey,
-                   let wrapper = try? CompanionJSON.object(from: Data(line.utf8)),
-                   wrapper["type"] as? String == "enc" {
-                    guard let data = wrapper["data"] as? String,
-                          let plain = try? CompanionAuth.open(data, key: sessionKey)
-                    else {
-                        finishLines()
-                        return
+                if let sessionKey {
+                    let wrapper = try? CompanionJSON.object(from: Data(line.utf8))
+                    if wrapper?["type"] as? String == "enc" {
+                        guard let data = wrapper?["data"] as? String,
+                              let plain = try? CompanionAuth.open(data, key: sessionKey)
+                        else {
+                            finishLines()
+                            return
+                        }
+                        line = String(decoding: plain, as: UTF8.self)
+                    } else {
+                        // Post-handshake traffic is encrypted only. Handshake
+                        // frames (challenge/welcome/error) arrive before the
+                        // key is installed; anything else plaintext after
+                        // that point is forged — drop the connection.
+                        let type = wrapper?["type"] as? String ?? ""
+                        if !["challenge", "welcome", "error"].contains(type) {
+                            finishLines()
+                            return
+                        }
                     }
-                    line = String(decoding: plain, as: UTF8.self)
                 }
                 if let waiter {
                     self.waiter = nil
+                    self.waiterID = nil
                     waiter.resume(returning: line)
                 } else {
                     lines.append(line)
@@ -949,6 +1086,7 @@ public final class CompanionControlClient {
             closed = true
             if let waiter {
                 self.waiter = nil
+                self.waiterID = nil
                 waiter.resume(returning: nil)
             }
         }
@@ -980,10 +1118,15 @@ public final class CompanionControlClient {
                         continuation.resume(returning: nil)
                         return
                     }
+                    let token = UUID()
                     self.waiter = continuation
+                    self.waiterID = token
                     self.queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
-                        guard let self, let waiter = self.waiter else { return }
+                        // Identity check: a stale timer must never steal a
+                        // later waiter's continuation.
+                        guard let self, let waiter = self.waiter, self.waiterID == token else { return }
                         self.waiter = nil
+                        self.waiterID = nil
                         waiter.resume(returning: nil)
                     }
                 }
@@ -1036,9 +1179,13 @@ public final class CompanionControlClient {
         else {
             throw MotoMirrorError.invalidInput("The relay rejected this control connection.")
         }
-        connection.sessionKey = CompanionAuth.sessionKey(
+        let derivedKey = CompanionAuth.sessionKey(
             token: config.token, serverNonce: serverNonce, clientNonce: clientNonce
         )
+        // Synchronous hop: the very next send must already encrypt, and
+        // the drain must already decrypt — an async assignment loses
+        // that race and the relay drops the plaintext frame.
+        connection.queue.sync { connection.sessionKey = derivedKey }
     }
 
     /// A persistent authenticated (and encrypted) control connection.

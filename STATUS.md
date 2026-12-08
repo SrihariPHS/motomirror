@@ -42,7 +42,7 @@ verification ran on the mini via `adb -s ZY22K8ZRM8` + the relay.
   fail (send-error close). FCM wake implemented end-to-end (Android
   messaging service, relay token registry, Swift HTTP v1 sender, queued
   offline unlock, push→connected metric both sides). **LIVE since
-  2026-12-08**: cold wake after `shutdown` reconnects in 515–1567 ms
+  2026-12-08**: cold wake after `shutdown` reconnects in ~0.4–1.6 s
   (relay log); queued offline unlock verified E2E (push → flush after
   welcome → consent prompt → Deny → CLI `denied: ...`). Caveat: idle
   delivery in Restricted standby bucket — see gaps.
@@ -127,6 +127,13 @@ verification ran on the mini via `adb -s ZY22K8ZRM8` + the relay.
 
 - Step 0 audit → P1 unlock (2 blocking bugs found+fixed) → P3 parallel
   connect/RTT/eids/act/UI → P2 FCM code + offline queue → P4 skill/CLI/MCP.
+- Post-hardening verification (2026-12-08): queued offline unlock re-verified
+  E2E after encryption (push 980 ms → flush → prompt → Deny → clean CLI
+  denied); agent self-tap during prompt refused by design; cold wake
+  397–955 ms in final smokes. Pairing v2 (proof+encrypted exchange) is
+  covered by Swift relay integration tests; the on-device pairing UI path
+  itself was not re-driven after the protocol change (existing installs
+  keep working via the documented migration fallback until re-paired).
 - Commits on `phone-use-companion`: b980c1b (P1+P3 core), 1a3074d (FCM+P4),
   c700ef7 + 2af6ded (status), then hardening batch (async-send crash
   guard, network-callback guard, flush-after-welcome, delayed shutdown,

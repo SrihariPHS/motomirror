@@ -1,6 +1,7 @@
 package com.srihari.motomirror.companion
 
 import android.content.Context
+import android.util.Log
 import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -101,7 +102,10 @@ private object SecureStore {
             val sealed = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
             PREFIX + Base64.encodeToString(cipher.iv + sealed, Base64.NO_WRAP)
         } catch (error: Exception) {
-            value // fallback: never lose the token over keystore trouble
+            // Fallback: never lose the token over keystore trouble — but
+            // make the downgrade visible instead of silent.
+            Log.e("PocketDeckStore", "Keystore encryption failed; storing token unencrypted", error)
+            value
         }
         prefs.edit().putString(key, stored).apply()
     }

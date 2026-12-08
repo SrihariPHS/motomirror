@@ -422,7 +422,14 @@ actor AgentToolbox {
         do {
             return try await sendOnce()
         } catch let error as MotoMirrorError {
-            if case .timeout = error { throw error } // command may still be running; never auto-retry
+            if case .timeout = error {
+                // Never auto-retry (command may still run on the phone),
+                // but drop the session so the NEXT call reconnects cleanly
+                // instead of failing forever on a dead connection.
+                companionSession?.close()
+                companionSession = nil
+                throw error
+            }
             companionSession?.close()
             companionSession = nil
             return try await sendOnce()
