@@ -55,6 +55,18 @@ public enum CompanionAuth {
     }
 }
 
+public enum CompanionHeartbeat {
+    public static let timeout: TimeInterval = 90
+
+    public static func isStale(
+        lastSeen: Date,
+        now: Date,
+        timeout: TimeInterval = CompanionHeartbeat.timeout
+    ) -> Bool {
+        now.timeIntervalSince(lastSeen) > timeout
+    }
+}
+
 public struct CompanionCommand: Sendable {
     public let id: String
     public let cmd: String
@@ -160,6 +172,7 @@ public final class CompanionRelay {
         var clientNonce: String?
         var serverNonce: String?
         var pairAttempts = 0
+        var lastSeen = Date()
 
         init(connection: NWConnection) {
             self.connection = connection
@@ -172,6 +185,7 @@ public final class CompanionRelay {
     private let log: Log
     private let queue = DispatchQueue(label: "motomirror.companion.relay")
     private var listener: NWListener?
+    private var heartbeat: DispatchSourceTimer?
     private var peers: [ObjectIdentifier: Peer] = [:]
     private var phone: Peer?
     private var controls: [ObjectIdentifier: Peer] = [:]
@@ -217,10 +231,31 @@ public final class CompanionRelay {
         listener.service = NWListener.Service(name: "MotoMirror Relay", type: "_motomirror._tcp")
         listener.start(queue: queue)
         self.listener = listener
+
+        // A phone that silently lost its network stays ESTABLISHED for a long
+        // time. Ping it and drop it when it stops answering, so "connected"
+        // never lies and the next reconnect can take over.
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 30, repeating: 30)
+        timer.setEventHandler { [weak self] in self?.heartbeatFired() }
+        timer.resume()
+        heartbeat = timer
+    }
+
+    private func heartbeatFired() {
+        guard let phone else { return }
+        if CompanionHeartbeat.isStale(lastSeen: phone.lastSeen, now: Date()) {
+            log("Phone stopped answering; dropping the stale connection")
+            close(phone)
+            return
+        }
+        send(["type": "ping"], to: phone)
     }
 
     public func stop() {
         queue.sync {
+            heartbeat?.cancel()
+            heartbeat = nil
             listener?.cancel()
             listener = nil
             phone?.connection.cancel()
@@ -289,6 +324,10 @@ public final class CompanionRelay {
                 close(peer)
             }
             return
+        }
+
+        if peer.role == "phone" {
+            peer.lastSeen = Date()
         }
 
         switch peer.role {

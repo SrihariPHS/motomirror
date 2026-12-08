@@ -76,6 +76,21 @@ final class CompanionTests: XCTestCase {
         )
     }
 
+    func testHeartbeatStaleness() {
+        let now = Date()
+        XCTAssertFalse(
+            CompanionHeartbeat.isStale(lastSeen: now.addingTimeInterval(-10), now: now)
+        )
+        XCTAssertTrue(
+            CompanionHeartbeat.isStale(lastSeen: now.addingTimeInterval(-91), now: now)
+        )
+        XCTAssertFalse(
+            CompanionHeartbeat.isStale(
+                lastSeen: now.addingTimeInterval(-200), now: now, timeout: 300
+            )
+        )
+    }
+
     func testConfigCodable() throws {
         let config = CompanionConfig(host: "192.168.4.63", port: 8765, token: "abc")
         let data = try JSONEncoder().encode(config)
