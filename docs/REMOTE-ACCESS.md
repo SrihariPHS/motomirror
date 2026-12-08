@@ -129,6 +129,23 @@ Firebase credentials this path is not enabled.
 - The relay connection uses one TCP socket with exponential backoff
   (1 s → 120 s) and a 45 s heartbeat, so a dropped network is cheap.
 
+## Speed
+
+Measured on a Moto G85 (Android 16) over the local network, 5-run medians
+through the CLI:
+
+| Operation | Companion app | adb path |
+| --- | --- | --- |
+| ping | 17-29 ms | - |
+| status | 16 ms | 365 ms (`info`) |
+| UI snapshot (40 elements) | 36-85 ms | 4009 ms (`ui snapshot`) |
+| key home | 19 ms | - |
+| screenshot | 173 ms JPEG / 415 ms PNG (1600 px) | - |
+
+The companion is about 100x faster for repeated UI reads because it uses the
+accessibility service directly instead of uiautomator's dump. Android rate-limits
+accessibility screenshots to roughly one per second; the command retries once.
+
 ## Security
 
 - The pairing token is a shared secret. It lives in app-private storage on the
@@ -152,3 +169,4 @@ Firebase credentials this path is not enabled.
 | Discovery finds the relay but never connects | The Mac advertises on every interface (VM and Docker bridges included) and mDNS hands the phone only one address. Type the LAN or Tailscale address. |
 | Accessibility turns off | Installing, force-stopping or updating the app disables it; re-enable in Settings → Accessibility. |
 | Snapshot is empty | The phone is locked or on a transition screen; retry or unlock it. |
+| Connection works at home but not away | Tailscale is off on the phone, or the host field only has the LAN address. Put both addresses in the field: `192.168.x.x,100.x.y.z`. |

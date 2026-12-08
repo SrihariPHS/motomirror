@@ -237,10 +237,13 @@ class PhoneAccessibilityService : AccessibilityService() {
 
     // MARK: - Screenshot
 
-    fun screenshot(): Bitmap? {
-        if (Build.VERSION.SDK_INT < 30) return null
+    data class Capture(val bitmap: Bitmap?, val errorCode: Int?)
+
+    fun screenshot(): Capture {
+        if (Build.VERSION.SDK_INT < 30) return Capture(null, null)
         val latch = CountDownLatch(1)
         val result = AtomicReference<Bitmap?>()
+        val failure = AtomicReference<Int?>()
         takeScreenshot(
             Display.DEFAULT_DISPLAY,
             Executor { it.run() },
@@ -251,7 +254,7 @@ class PhoneAccessibilityService : AccessibilityService() {
                         val bitmap = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
                         result.set(bitmap?.copy(Bitmap.Config.ARGB_8888, false))
                         buffer.close()
-                    } catch (error: Exception) {
+                    } catch (_: Exception) {
                         result.set(null)
                     } finally {
                         latch.countDown()
@@ -260,12 +263,13 @@ class PhoneAccessibilityService : AccessibilityService() {
 
                 override fun onFailure(errorCode: Int) {
                     result.set(null)
+                    failure.set(errorCode)
                     latch.countDown()
                 }
             }
         )
         latch.await(10, TimeUnit.SECONDS)
-        return result.get()
+        return Capture(result.get(), failure.get())
     }
 
     // MARK: - Helpers
@@ -315,6 +319,10 @@ class PhoneAccessibilityService : AccessibilityService() {
     }
 
     companion object {
+        // AccessibilityService takeScreenshot error codes.
+        const val ERROR_RATE_LIMIT = 1
+        const val ERROR_SECURE_WINDOW = 4
+
         @Volatile
         var instance: PhoneAccessibilityService? = null
             private set

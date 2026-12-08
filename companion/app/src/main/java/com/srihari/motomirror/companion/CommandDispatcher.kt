@@ -366,8 +366,21 @@ class CommandDispatcher(private val context: Context) {
     }
 
     private fun screenshot(args: JSONObject): JSONObject {
-        val captured = requireService(PhoneAccessibilityService.instance).screenshot()
-            ?: throw IllegalStateException("Screenshot is unavailable (API < 30, secure window, or rate limit).")
+        val service = requireService(PhoneAccessibilityService.instance)
+        var capture = service.screenshot()
+        if (capture.bitmap == null && capture.errorCode == PhoneAccessibilityService.ERROR_RATE_LIMIT) {
+            // Android allows about one accessibility screenshot per second.
+            Thread.sleep(1_200)
+            capture = service.screenshot()
+        }
+        val captured = capture.bitmap ?: throw IllegalStateException(
+            when (capture.errorCode) {
+                PhoneAccessibilityService.ERROR_RATE_LIMIT -> "Screenshot rate limit; try again in a second."
+                PhoneAccessibilityService.ERROR_SECURE_WINDOW -> "The screen is secure and cannot be captured."
+                null -> "Screenshot needs Android 11 or newer."
+                else -> "Screenshot failed (code ${capture.errorCode})."
+            }
+        )
         // Full-resolution PNGs take seconds to compress and ship; an agent
         // rarely needs more than a readable 1600 px edge.
         val maxDimension = args.optInt("max", 1600).coerceIn(320, 4000)
