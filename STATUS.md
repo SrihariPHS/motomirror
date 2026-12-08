@@ -15,7 +15,7 @@ verification ran on the mini via `adb -s ZY22K8ZRM8` + the relay.
   no `companion/app/google-services.json`, no
   `~/.config/motomirror/fcm-service-account.json`. Project
   `motomirror-companion` therefore unverified here — see NEEDS USER.
-- Tailscale on phone is off (no Android peer online in tailnet).
+- Tailscale on phone was off (no Android peer online in tailnet). **2026-12-08 later: user signed in on the phone; peer `oppo-a96` 100.87.254.97 now ACTIVE, direct peer-to-peer.**
 - Android build on mini needs official Gradle 8.10 at `~/gradle-8.10` +
   fresh `GRADLE_USER_HOME` (`~/.gradle` is TCC-blocked over SSH; brew
   gradle's native lib fails to load on this OS).
@@ -61,7 +61,7 @@ verification ran on the mini via `adb -s ZY22K8ZRM8` + the relay.
 | LAN | ping median **5.9 ms** (5 samples 5.2–8.6) | `companion ping` (incl. fresh auth/control conn per call) |
 | LAN | phone connect 33–122 ms, RTT 15–16 ms | `deviceInfo` / `benchmark` |
 | LAN | snapshot ~40 ms class | docs history + live smoke |
-| Tailscale | **not measured (phone off)** | Mac-side TCP to own TS addr 1.2–2.9 ms is NOT the phone path |
+| Tailscale | ICMP mini↔phone (direct): warm **5–27 ms**, avg 34.8 ms; first/colds ~**75–107 ms** (Wi-Fi radio wake) | `ping 100.87.254.97` + `tailscale ping` (direct via 192.168.4.83); companion still prefers LAN at home, TS is the anywhere path |
 | Tunnel | **not configured** | no hostname/cloudflared ingress for 8765 set up |
 | Push→connected | not measurable until FCM files exist | metric implemented both sides |
 
@@ -74,7 +74,7 @@ verification ran on the mini via `adb -s ZY22K8ZRM8` + the relay.
   (`unlocked | system credential confirmed`), but that run predated the
   async-dispatch fix and its CLI reply was lost. One user finger-tap on a
   fresh `unlock-request` closes it (NEEDS USER #2).
-- Tailscale + tunnel phone-path benchmarks pending (#3, #4).
+- Tailscale relay-over-TS app RTT pending a TS-only run (#3 follow-up); tunnel benchmark pending (#4).
 - Timeout audit log can double-entry when activity and dispatcher
   deadlines race (mitigated with +2 s grace; cosmetic only).
 - `benchmark` lists every local relay address (relay binds all
@@ -92,9 +92,10 @@ verification ran on the mini via `adb -s ZY22K8ZRM8` + the relay.
 2. **One finger unlock**: run/ask for `motomirrorctl companion
    unlock-request` on the mini, tap Allow once, authenticate. Confirms the
    clean `unlocked` CLI result end-to-end.
-3. **Tailscale on the phone**: open Tailscale (companion home screen has
-   the button), sign in to the tailnet, connect. Then LAN↔Tailscale
-   failover + RTT can be benchmarked for real.
+3. ~~Tailscale on the phone~~ DONE 2026-12-08: signed in, peer active
+   direct (see latency table). Optional follow-up: force TS-only run
+   (remove LAN from phone host list temporarily) to measure relay-over-TS
+   app RTT; tunnel-level numbers above are the honest proxy until then.
 4. **Cloudflare Tunnel decision**: confirm domain/hostname for the
    fallback (`*.example.com` → mini:8765 via cloudflared TCP ingress) and
    add it to the phone's host list; agent then benchmarks it.
